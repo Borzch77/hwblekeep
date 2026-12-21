@@ -8,7 +8,7 @@ ensure_state
 echo $$ > "$NOTIFY_PIDFILE"
 log_msg "notify-watch started pid=$$ debounce=${NOTIFY_DEBOUNCE}s ignore='${NOTIFY_IGNORE_PKGS}'"
 
-trap 'rm -f "$NOTIFY_PIDFILE"; log_msg "notify-watch stopped pid=$$"; exit 0' TERM INT
+trap '[ "$(cat "$NOTIFY_PIDFILE" 2>/dev/null)" = "$$" ] && rm -f "$NOTIFY_PIDFILE"; log_msg "notify-watch stopped pid=$$"; exit 0' TERM INT
 
 handle_event() {
   pkg=$1

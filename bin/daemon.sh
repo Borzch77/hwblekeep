@@ -17,7 +17,8 @@ shutdown_daemon() {
   release_attempt_wake
   restore_location
   [ "$(cat "$LOCKDIR/pid" 2>/dev/null)" = "$$" ] && release_lock
-  rm -f "$PIDFILE" "$STATE/sleep.pid"
+  [ "$(cat "$PIDFILE" 2>/dev/null)" = "$$" ] && rm -f "$PIDFILE"
+  [ "$(cat "$STATE/sleep.pid" 2>/dev/null)" = "$sp" ] && rm -f "$STATE/sleep.pid"
   log_msg "daemon stopped pid=$$"
   exit 0
 }
