@@ -1,65 +1,84 @@
-# hwblekeep
+# hwblekeep 2.0.0
 
 Лёгкий модуль KernelSU/Magisk для стабильного BLE-соединения Huawei Health с часами
-(по умолчанию адрес `ba:56` / HUAWEI WATCH GT-A56).
+(Android 14, Infinix X6710, часы `ba:56`). Режим **notification-first**: соединение
+поддерживается без постоянных Doze/appops-поблажек, а принятое уведомление запускает
+переподключение, если связь оборвалась.
 
-## Что нашлось при диагностике (Android 14, Infinix X6710)
+## Что изменилось в 2.0.0
 
-1. Уведомление в шторке — foreground-уведомление `DaemonService`, а не признак связи:
-   оно остаётся, даже когда основной процесс `com.huawei.health` убит.
-2. Основной процесс в фоне получает `oom_score_adj=700..915` и периодически
-   убивается/засыпает. Демон при этом живёт, уведомление висит, BLE-связи нет.
-3. Главная причина «не подключается»: при **выключенной геолокации** (`location_mode=0`)
-   Android вешает BLE-сканы приложения (`Suspended Time ~15000ms, Active Time 1ms`,
-   0 результатов). При включении локации скан сразу находит часы (1 result) и
-   соединение поднимается за ~3-15 с без открытия приложения.
-4. Запуск `MainActivity` форсирует переподключение за ~12 с даже в фоне.
+- `stop`, TERM демона/trigger и удаление модуля восстанавливают временно включённую
+  локацию и освобождают wake lock, включая восстановление после принудительного KILL.
+- Удаление останавливает daemon, watcher и все зарегистрированные trigger-процессы.
+  PID проверяется по `/proc/<pid>/cmdline`, поэтому устаревший PID не завершает чужой процесс.
+- Неверный `mode` отклоняется до изменения конфигурации.
+- После перезагрузки сбрасывается `last_bt_reset_up`: старый uptime не блокирует aggressive mode.
+- Добавлен изолированный регрессионный тест без изменения реальных Bluetooth/локации.
+- Команды в документации используют полный путь: модуль не добавляет глобальный `hwblekeep` в PATH.
 
-## Стратегии
+Основа notification-first появилась в 1.2.0: событийный `logcat`-watcher, фильтрация
+служебных уведомлений, расписание `60 300 900 1800 3600`, короткий wake lock попытки
+и временная локация только для зависшего BLE-скана.
 
-| Стратегия | Что делает | Стоимость |
-|---|---|---|
-| location | при обрыве включает геолокацию (`location_mode=3`), иначе BLE-скан приостановлен | 1 `settings get` раз в тик |
-| protect | `oom_score_adj=0` основному процессу + разморозка cgroup | чтение/запись файла раз в тик |
-| appops/perms | whitelist deviceidle, standby bucket, appops allow, `ACCESS_BACKGROUND_LOCATION` | один раз при старте |
-| poll | раз в `INTERVAL` (180 с) один `dumpsys bluetooth_manager` | ~0.1 с CPU раз в 3 мин |
-| revive/nudge | если процесс мёртв или связь не поднялась — `am start` MainActivity | с cooldown 900 с |
-| bt_reset | если отключено дольше `BT_RESET_AFTER` — `svc bluetooth disable/enable` | только aggressive |
+## Логика переподключения
 
-## Режимы (`hwblekeep mode ...`)
+1. **Связь есть** — только проверка раз в `INTERVAL=600` с; постоянные поблажки не выдаются.
+2. **Уведомление пришло, связи нет** — нудж `MainActivity`, ожидание до `NUDGE_WAIT=90` с
+   без изменения локации. Wake lock `hwblekeep-attempt-<pid>` не даёт deep sleep растянуть
+   попытку; он снимается в конце, а watchdog — через 200 с.
+3. Если приложение реально сканировало, скан завис (`Suspended Time ≥ 90%`,
+   `Active Time < 10%`), а локация выключена — включается `location_mode=2` на
+   `LOCATION_WAIT=45` с. После успеха выдерживается `LOCATION_GRACE=5` с и возвращается `0`.
+4. Без уведомлений при обрыве используется `RETRY_SCHEDULE`
+   (`60 300 900 1800 3600`, последнее значение повторяется). Принятое уведомление
+   запускает внеочередную попытку с учётом `NOTIFY_DEBOUNCE=20`.
+5. Таймеры эпизода хранятся по `/proc/uptime` и сбрасываются после перезагрузки.
 
-- `minimal` — location + protect + poll (без открытия UI и без BT reset).
-- `balanced` (по умолчанию) — то же + revive/nudge (cooldown 15 мин).
-- `aggressive` — balanced + BT reset через 20 мин без связи (cooldown 30 мин).
+## Режимы
 
-## Установка
+- `minimal` — без временной локации и без BT reset.
+- `balanced` (по умолчанию) — временная локация только для зависшего скана.
+- `aggressive` — balanced + сброс Bluetooth через 20 мин без связи (cooldown 30 мин).
+
+**Важно:** корректная команда `mode` намеренно перезаписывает конфиг шаблоном выбранного
+режима. Неверное имя режима конфиг не меняет.
+
+## Установка и обновление
 
 ```sh
-# zip модуля установить через KernelSU/ksud, перезагрузить телефон
-ksud module install hwblekeep-v1.0.0.zip
+su -c 'ksud module install /storage/emulated/0/Documents/hwblekeep/v2.0.0/hwblekeep-v2.0.0.zip'
+su -c 'sh /data/adb/modules/hwblekeep/bin/hwblekeep restart'
 ```
 
-Конфиг (правится пользователем, переживает обновления):
-`/data/adb/hwblekeep/config.conf`; лог: `/data/adb/hwblekeep/log`.
-После правки: `hwblekeep restart`.
+После установки через `modules_update` может потребоваться перезагрузка. Пользовательский
+конфиг `/data/adb/hwblekeep/config.conf` сохраняется; новые ключи добавляются автоматически.
+Лог: `/data/adb/hwblekeep/log` (ротация после ~64 КБ). После правки конфига выполните restart.
 
-## Управление и тесты
+## Управление и проверки
+
+Глобальной команды `hwblekeep` нет; используйте полный путь:
 
 ```sh
-hwblekeep status            # состояние
-hwblekeep check --force     # один тик с игнором cooldown
-hwblekeep test              # самопроверка (root, права, protect, daemon, лог)
-hwblekeep test live         # + реальная проверка переподключения (до 40 с)
-hwblekeep nudge             # принудительный reconnect-нудж
-hwblekeep action            # то же, что кнопка Action в KSU
-hwblekeep mode balanced
+su -c 'sh /data/adb/modules/hwblekeep/bin/hwblekeep status'
+su -c 'sh /data/adb/modules/hwblekeep/bin/hwblekeep check --force'
+su -c 'sh /data/adb/modules/hwblekeep/bin/hwblekeep test'
+su -c 'sh /data/adb/modules/hwblekeep/bin/hwblekeep nudge'
+su -c 'sh /data/adb/modules/hwblekeep/bin/hwblekeep action'
+su -c 'sh /data/adb/modules/hwblekeep/bin/hwblekeep mode balanced'
+su -c 'sh /data/adb/modules/hwblekeep/bin/hwblekeep log 30'
+su -c 'sh /data/adb/modules/hwblekeep/bin/hwblekeep stop'
+su -c 'sh /data/adb/modules/hwblekeep/bin/hwblekeep start'
 ```
+
+`test live` дополнительно выполняет реальную попытку переподключения и может временно
+включить локацию; без необходимости его не запускайте. Обычный `test` этого не делает.
 
 ## Ограничения
 
-- Модуль не создаёт соединение сам — он убирает причины, мешающие приложению
-  сканировать и подключаться.
-- `location` оставляет геолокацию включённой после срабатывания (не возвращает
-  выключенное пользователем обратно). Отключается через `ENABLE_LOCATION=0`.
-- `nudge/revive` использует запуск `MainActivity` (единственный проверенный способ
-  переинициализации BLE в фоне); в balanced срабатывает редко благодаря protect+location.
+- Первое уведомление, пришедшее в момент обрыва, может не попасть на часы; watcher помогает
+  переподключиться для следующих. Основная цель — не разрывать установленную связь.
+- Модуль не создаёт соединение сам: он запускает Huawei Health и устраняет условия зависшего скана.
+- `MainActivity` может кратко появиться на экране во время попытки.
+- Пока временно включена локация (до 45 с + 5 с), другие приложения теоретически могут её использовать.
+- Если пользователь изменил режим локации в окне попытки, модуль оставляет чужое изменение.
+- Проверено на указанном устройстве; другие прошивки могут иначе оформлять `dumpsys bluetooth_manager`.

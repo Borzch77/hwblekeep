@@ -6,48 +6,67 @@ MODDIR=$(cd "$(dirname "$0")/.." && pwd)
 usage() {
   cat <<EOF
 hwblekeep - Huawei Health BLE keeper
-usage: hwblekeep <command>
-  status            show link/process/daemon state
-  check [--force]   run one evaluation tick
+usage: sh $MODDIR/bin/hwblekeep <command>
+  status            show link/process/daemon/timers state
+  check [--force]   run one evaluation tick (--force runs attempt now)
   nudge             immediately start reconnect nudge
   action            status + forced tick (KSU action button)
   mode <m>          minimal | balanced | aggressive (rewrites config, restarts)
   start | stop | restart
-  test [live]       self-test; "live" also checks real reconnect
-  log               tail daemon log
+  test [live]       self-test; "live" also runs a real reconnect attempt if down
+  log [n]           tail daemon log
 EOF
 }
 
 set_cfg() { sed -i "s|^$1=.*|$1=$2|" "$STATE/config.conf" 2>/dev/null; }
 
 apply_preset() {
+  case "$1" in
+    minimal|balanced|aggressive) ;;
+    *) echo "unknown mode: $1 (minimal|balanced|aggressive)"; return 1 ;;
+  esac
   cp "$MODDIR/config.conf" "$STATE/config.conf"
   case "$1" in
     minimal)
-      set_cfg MODE minimal; set_cfg ENABLE_NUDGE 0; set_cfg ENABLE_REVIVE 0
-      set_cfg ENABLE_BT_RESET 0; set_cfg ENABLE_LOCATION 1 ;;
+      set_cfg MODE minimal; set_cfg ENABLE_NUDGE 1; set_cfg ENABLE_REVIVE 1
+      set_cfg ENABLE_LOCATION 0; set_cfg ENABLE_BT_RESET 0 ;;
     balanced)
       set_cfg MODE balanced; set_cfg ENABLE_NUDGE 1; set_cfg ENABLE_REVIVE 1
-      set_cfg ENABLE_BT_RESET 0; set_cfg ENABLE_LOCATION 1 ;;
+      set_cfg ENABLE_LOCATION 1; set_cfg ENABLE_BT_RESET 0 ;;
     aggressive)
       set_cfg MODE aggressive; set_cfg ENABLE_NUDGE 1; set_cfg ENABLE_REVIVE 1
-      set_cfg ENABLE_BT_RESET 1; set_cfg ENABLE_LOCATION 1 ;;
-    *)
-      echo "unknown mode: $1 (minimal|balanced|aggressive)"; return 1 ;;
+      set_cfg ENABLE_LOCATION 1; set_cfg ENABLE_BT_RESET 1 ;;
   esac
 }
 
 print_status() {
-  pid=$(app_pid); dp=$(daemon_pid); conn=$(is_connected)
+  pid=$(app_pid); dp=$(daemon_pid); np=$(notify_pid); conn=$(is_connected)
+  ver=$(sed -n 's/^version=//p' "$MODDIR/module.prop" 2>/dev/null | head -n1)
   adj="-"
   [ -n "$pid" ] && adj=$(cat "/proc/$pid/oom_score_adj" 2>/dev/null)
-  echo "hwblekeep mode=$MODE daemon=${dp:-stopped} interval=${INTERVAL}s"
+  snap=$(scan_snapshot)
+  started=$(echo "$snap" | awk '{print $1}')
+  st=$(echo "$snap" | awk '{print $2}')
+  now=$(now_up)
+  since=$(cat "$STATE/disc_since_up" 2>/dev/null)
+  next=$(cat "$STATE/next_attempt_up" 2>/dev/null)
+  if [ -n "$since" ]; then
+    down=$((now - since))
+    [ "$down" -lt 0 ] && down=0
+    eta="?"
+    if [ -n "$next" ]; then eta=$((next - now)); [ "$eta" -lt 0 ] && eta=0; fi
+    timer="disconnected=${down}s next_attempt_in=${eta}s"
+  else
+    timer="disconnected=no"
+  fi
+  echo "hwblekeep ${ver:-?} mode=$MODE daemon=${dp:-stopped} notify_watch=${np:-stopped} interval=${INTERVAL}s"
   echo "app=$APP pid=${pid:-dead} adj=$adj"
-  echo "watch=$WATCH_ADDR connected=$conn"
-  echo "event=$(last_event)"
-  echo "scan=$(scan_info)"
-  echo "location_mode=$(settings get secure location_mode 2>/dev/null)"
-  echo "last_nudge=$(cat "$STATE/last_nudge" 2>/dev/null || echo never) last_revive=$(cat "$STATE/last_revive" 2>/dev/null || echo never)"
+  echo "watch=$WATCH_ADDR connected=$conn (pid+gatt) event=$(last_event)"
+  echo "scan_state=$st scans_started=${started:-0} info=$(scan_info)"
+  echo "location_mode=$(get_location_mode) loc_owned=$(cat "$STATE/loc_owned" 2>/dev/null || echo 0)"
+  echo "timers: $timer retry_schedule='$RETRY_SCHEDULE' debounce=${NOTIFY_DEBOUNCE}s"
+  echo "flags: notify_watch=$ENABLE_NOTIFY_WATCH protect=$ENABLE_PROTECT appop=$ENABLE_APPOP location=$ENABLE_LOCATION bt_reset=$ENABLE_BT_RESET"
+  echo "last_notify_up=$(cat "$STATE/last_notify_trigger_up" 2>/dev/null || echo never) last_spawn_up=$(cat "$STATE/last_notify_spawn_up" 2>/dev/null || echo never)"
 }
 
 cmd_test() {
@@ -58,59 +77,88 @@ cmd_test() {
   info() { echo "INFO $*"; }
 
   [ "$(id -u)" = "0" ] && ok "root uid=0" || no "root required (uid=$(id -u))"
-  for f in module.prop service.sh bin/daemon.sh bin/lib.sh bin/hwblekeep config.conf; do
-    [ -f "$MODDIR/$f" ] || no "missing $f"
+  missing=0
+  for f in module.prop service.sh bin/daemon.sh bin/lib.sh bin/hwblekeep bin/notify-watch.sh bin/notify-trigger.sh config.conf; do
+    [ -f "$MODDIR/$f" ] || { missing=1; no "missing $f"; }
   done
-  ok "module files present ($MODDIR)"
-  ensure_state && ok "config loaded: MODE=$MODE INTERVAL=${INTERVAL}s OOM_ADJ=$OOM_ADJ" || no "config load"
+  [ "$missing" = 0 ] && ok "module files present ($MODDIR)"
+  ensure_state && ok "config: MODE=$MODE INTERVAL=${INTERVAL}s schedule='$RETRY_SCHEDULE' debounce=${NOTIFY_DEBOUNCE}s" || no "config load"
 
   apply_perms_once; apply_appops_once
-  dumpsys package "$APP" 2>/dev/null | grep -q "ACCESS_BACKGROUND_LOCATION: granted=true" \
-    && ok "ACCESS_BACKGROUND_LOCATION granted" || info "ACCESS_BACKGROUND_LOCATION not granted (ENABLE_PERMS=$ENABLE_PERMS)"
-  cmd appops get "$APP" 2>/dev/null | grep -q "RUN_ANY_IN_BACKGROUND: allow" \
-    && ok "appops RUN_ANY_IN_BACKGROUND allow" || info "appops not verified (ENABLE_APPOP=$ENABLE_APPOP)"
+  cmd deviceidle whitelist 2>/dev/null | grep -q "$APP" \
+    && info "deviceidle whitelist contains $APP (ENABLE_APPOP=$ENABLE_APPOP)" || ok "deviceidle whitelist clean"
+  cmd appops get "$APP" RUN_ANY_IN_BACKGROUND 2>/dev/null | grep -q "allow" \
+    && info "appops RUN_ANY_IN_BACKGROUND allow (ENABLE_APPOP=$ENABLE_APPOP)" || ok "appops exemption not forced"
 
+  pid=$(app_pid)
   c=$(is_connected)
-  case "$c" in 0|1) ok "connection detection works (connected=$c)" ;; *) no "connection detection" ;; esac
+  case "$c" in
+    0|1) ok "connection detection works (connected=$c, gatt-based)" ;;
+    *) no "connection detection returned '$c'" ;;
+  esac
+  if [ -z "$pid" ] && [ "$c" != "0" ]; then no "dead process reported connected"; fi
   info "event: $(last_event)"
+
+  snap=$(scan_snapshot)
+  started=$(echo "$snap" | awk '{print $1}')
+  st=$(echo "$snap" | awk '{print $2}')
+  case "$st" in
+    none|active|suspended) ok "scan detector: started=$started state=$st" ;;
+    *) no "scan detector invalid: '$snap'" ;;
+  esac
+
+  r1=$(retry_delay 1); r2=$(retry_delay 3); r3=$(retry_delay 20)
+  [ "$r1" = "60" ] && [ "$r2" = "900" ] && [ "$r3" = "3600" ] \
+    && ok "retry schedule: 1->${r1}s 3->${r2}s 20->${r3}s (last repeats)" \
+    || no "retry schedule wrong: $r1 / $r2 / $r3"
+
+  loc_before=$(get_location_mode)
+  restore_location
+  loc_after=$(get_location_mode)
+  [ "$loc_before" = "$loc_after" ] && ok "location guard: no change without ownership (mode=$loc_after)" \
+    || no "location changed unexpectedly: $loc_before -> $loc_after"
 
   pid=$(app_pid)
   if [ -n "$pid" ]; then
     old=$(cat "/proc/$pid/oom_score_adj" 2>/dev/null)
     protect_pid "$pid"
     new=$(cat "/proc/$pid/oom_score_adj" 2>/dev/null)
-    [ "$new" = "$OOM_ADJ" ] && ok "protect: pid=$pid oom_score_adj $old -> $new" || no "protect failed (adj=$new, want $OOM_ADJ)"
+    if [ "$ENABLE_PROTECT" = "1" ]; then
+      [ "$new" = "$OOM_ADJ" ] && ok "protect: pid=$pid oom_score_adj $old -> $new" || no "protect failed (adj=$new, want $OOM_ADJ)"
+    else
+      [ "$new" = "$old" ] && ok "protect disabled: oom_score_adj unchanged ($new)" || no "protect changed adj while disabled ($old -> $new)"
+    fi
   else
     info "main process not running (use 'test live' or 'action' to revive)"
   fi
 
-  if [ -n "$(daemon_pid)" ]; then ok "daemon running pid=$(daemon_pid)"; else info "daemon not running (start it: hwblekeep start)"; fi
+  if [ -n "$(daemon_pid)" ]; then ok "daemon running pid=$(daemon_pid)"; else info "daemon not running (start: hwblekeep start)"; fi
+  if [ "$ENABLE_NOTIFY_WATCH" = "1" ]; then
+    [ -n "$(notify_pid)" ] && ok "notify watcher running pid=$(notify_pid)" || no "notify watcher not running"
+  else
+    [ -z "$(notify_pid)" ] && ok "notify watcher disabled by config" || no "notify watcher running while disabled"
+  fi
 
-  log_msg "selftest pass=$pass fail=$fail"
-  [ -f "$LOGFILE" ] && tail -n 1 "$LOGFILE" | grep -q "selftest" \
+  probe="selftest-probe-$$"
+  log_msg "$probe"
+  [ -f "$LOGFILE" ] && tail -n 1 "$LOGFILE" | grep -q "$probe" \
     && ok "log writable ($LOGFILE)" || no "log not writable"
 
   if [ "$live" = "live" ]; then
     if [ "$(is_connected)" = "1" ]; then
       ok "live: already connected"
     else
-      info "live: disconnected -> location + nudge, waiting up to 40s"
-      [ "$ENABLE_LOCATION" = "1" ] && ensure_location
-      echo "$(date +%s)" > "$STATE/last_nudge"
-      do_nudge
-      n=0
-      while [ "$n" -lt 14 ]; do
-        sleep 3; n=$((n + 1))
-        if [ "$(is_connected)" = "1" ]; then break; fi
-      done
+      info "live: running reconnect attempt (nudge then optional temporary location; may take up to $((NUDGE_WAIT + LOCATION_WAIT))s)"
+      eval_once force
       if [ "$(is_connected)" = "1" ]; then
-        ok "live: reconnected after ~$((n * 3))s ($(last_event))"
+        ok "live: reconnected (event=$(last_event), loc=$(get_location_mode))"
       else
-        no "live: still disconnected after 40s (pid=$(app_pid))"
+        no "live: still disconnected (pid=$(app_pid), loc=$(get_location_mode))"
       fi
     fi
   fi
 
+  log_msg "selftest pass=$pass fail=$fail live=${live:-no}"
   echo "SUMMARY pass=$pass fail=$fail"
   [ "$fail" = "0" ]
 }
@@ -129,6 +177,7 @@ case "$cmd" in
     eval_once force; print_status ;;
   mode)
     apply_preset "$1" || exit 1
+    ensure_state
     if [ -n "$(daemon_pid)" ]; then stop_daemon quiet; start_daemon; fi
     print_status ;;
   start)

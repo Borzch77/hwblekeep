@@ -1,6 +1,6 @@
 id=hwblekeep
 name=Huawei Watch BLE Keeper
-version=1.0.0
-versionCode=1
+version=2.0.0
+versionCode=4
 author=local
-description=Keeps Huawei Health connected to the watch: OOM/freeze protection, light 3-min BLE poll, reconnect nudge, optional Bluetooth reset.
+description=Notification-first Huawei Health BLE keeper: keeps the watch link alive without Doze/appops exemptions, event-driven notification watcher, immediate reconnect on notifications, temporary location only when BLE scan is suspended.

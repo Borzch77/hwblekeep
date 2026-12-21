@@ -1,18 +1,34 @@
 #!/system/bin/sh
-# hwblekeep daemon: light poll every INTERVAL seconds (default 180)
+# hwblekeep daemon: event-driven connection guard with dynamic retry schedule.
 MODDIR=$(cd "$(dirname "$0")/.." && pwd)
 . "$MODDIR/bin/lib.sh"
 ensure_state
 
 echo $$ > "$PIDFILE"
-log_msg "daemon started pid=$$ mode=$MODE interval=${INTERVAL}s"
-apply_perms_once
-apply_appops_once
+log_msg "daemon started pid=$$ mode=$MODE interval=${INTERVAL}s retry='${RETRY_SCHEDULE}' notify_watch=${ENABLE_NOTIFY_WATCH}"
+cleanup_legacy_exemptions
 
-trap 'rm -f "$PIDFILE"; log_msg "daemon stopped pid=$$"; exit 0' TERM INT
+shutdown_daemon() {
+  trap - TERM INT
+  sp=$(cat "$STATE/sleep.pid" 2>/dev/null)
+  if [ -n "$sp" ] && [ -r "/proc/$sp/cmdline" ] && tr '\0' ' ' < "/proc/$sp/cmdline" 2>/dev/null | grep -q "sleep"; then
+    kill -TERM "$sp" 2>/dev/null || true
+  fi
+  release_attempt_wake
+  restore_location
+  [ "$(cat "$LOCKDIR/pid" 2>/dev/null)" = "$$" ] && release_lock
+  rm -f "$PIDFILE" "$STATE/sleep.pid"
+  log_msg "daemon stopped pid=$$"
+  exit 0
+}
+trap shutdown_daemon TERM INT
 
 while :; do
   eval_once
-  sleep "${INTERVAL:-180}" &
-  wait $!
+  w=$(next_wait)
+  sleep "${w:-600}" &
+  sp=$!
+  echo "$sp" > "$STATE/sleep.pid"
+  wait "$sp"
+  rm -f "$STATE/sleep.pid"
 done
