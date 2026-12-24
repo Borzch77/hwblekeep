@@ -11,7 +11,7 @@ cleanup_legacy_exemptions
 shutdown_daemon() {
   trap - TERM INT
   sp=$(cat "$STATE/sleep.pid" 2>/dev/null)
-  if [ -n "$sp" ] && [ -r "/proc/$sp/cmdline" ] && tr '\0' ' ' < "/proc/$sp/cmdline" 2>/dev/null | grep -q "sleep"; then
+  if proc_cmdline_has "$sp" "sleep"; then
     kill -TERM "$sp" 2>/dev/null || true
   fi
   release_attempt_wake

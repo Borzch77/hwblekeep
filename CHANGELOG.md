@@ -1,5 +1,74 @@
 # Changelog
 
+## v3.0.2 (versionCode 9, 2026-12-24)
+- Исправлено: fallback-запуск Huawei Health через `monkey` менял системную фиксацию
+  автоповорота (`monkey` сам включает `accelerometer_rotation=1`), из-за чего при
+  автозапуске Health сбивалась настройка автоповорота. Теперь перед `monkey` снимаются
+  `accelerometer_rotation` и `user_rotation`, после запуска исходные значения
+  восстанавливаются (только если изменились); в лог пишется
+  `monkey: auto-rotate settings restored (...)`. Если автоповорот был включён — остаётся
+  включённым. Тест `tests/test_revive.sh` дополнен (12/12).
+- Публикация: GitHub Release v3.0.2 (zip-ассет, SHA256) и обновление файлов репозитория.
+
+## v3.0.1 (versionCode 8, 2026-12-23)
+- Исправлен автозапуск Huawei Health при мёртвом основном процессе: launcher-компонент
+  разрешается через `cmd package resolve-activity` и запускается явно
+  (`am start --user 0 -n <component> --activity-single-top`), с fallback на implicit
+  launcher Intent и `monkey`. Ошибка в выводе `am` при exit code 0 теперь распознаётся.
+- Успех revive проверяется по фактическому появлению PID и его стабильности, а не по exit
+  code; на попытку приходится до 3 циклов запуска. В лог пишется компактный итог
+  `revive: started|failed`.
+- Если процесс после запуска падает, а `/data/user/0/<APP>/cache/lspatch` существует,
+  кэш LSPatch один раз перемещается в резерв `/data/local/tmp/hwblekeep-lspatch-backup-*`
+  (cooldown 6 ч, данные приложения не трогаются), затем выполняется один повторный запуск.
+- Добавлены sandbox-тесты `tests/test_revive.sh` (11/11); существующие проверки сохранены:
+  regressions 9/9, compat 21/21, WebUI 11/11, idle 3/3, live selftest 13/13.
+- Политика `RETRY_SCHEDULE`, временной локации и BT reset не изменялись.
+
+## v3.0.0 (versionCode 7, 2026-12-21)
+- Мажорный релиз под Android 14 / KernelSU Next: notification-first reconnect, универсальный
+  детектор активного BLE GATT, PackageManager states и безопасная остановка.
+- Снижена фоновая активность: проверка при связи раз в 30 минут, WebUI останавливает таймеры
+  в фоне и использует обновление раз в 60 с (15 с без связи), статус читает системные данные
+  одним снимком и не изменяет статистику.
+- Идемпотентный запуск daemon/watcher, уменьшено число обращений к PackageManager и служебных
+  записей; watcher уведомлений работает без отдельного `awk`, wake-lock watchdog привязан к PID.
+- WebUI с управлением службой/reconnect/режимом/статистикой, маскировкой MAC и read-only KSU Action.
+- Сохранены `RETRY_SCHEDULE`, временная локация только при зависшем скане и BT reset по правилам.
+- Проверки: selftest 13/13; регрессии 9/9, 21/21, 11/11 и idle 3/3.
+
+## v2.1.1 (versionCode 6, 2026-12-21)
+- Проверка при активном соединении выполняется раз в 1800 с; только legacy default 600 мигрирует,
+  расписание reconnect и политика временной локации не изменены.
+- WebUI прекращает таймеры при hidden/blur/pagehide; интервал обновления 60 с при связи и 15 с
+  без связи. Backend повторно использует единые snapshots Bluetooth/package, статистика в steady
+  connected не перечитывается и не перезаписывается.
+- Повторный `start` не перезапускает исправные daemon/watcher; watcher уведомлений работает без
+  отдельного `awk`-процесса, daemon сокращает обращения к PackageManager и служебные записи.
+- Watchdog попытки освобождает wake lock по PID владельца; добавлен `tests/test_idle.sh` (3/3).
+
+## v2.1.0 (versionCode 5, 2026-12-21)
+- Исправлен ложный `app unavailable` после reboot: `pm path` получает retry при transient
+  ошибке PackageManager, а положительный installed cache сохраняется между запусками.
+- Различаются `installed`, `missing`, `unknown` (PackageManager unavailable). Установленный,
+  но не запущенный Health доступен для штатного revive; stopped process не равен missing package.
+- CLI/WebUI показывают `pm_state`; stale app-degraded очищается после успешной проверки,
+  а независимые реальные ошибки GATT/Bluetooth сохраняются.
+- Исправлен ложный `connected=0` при активном GATT: `AdapterProperties.ConnectionState:
+  STATE_DISCONNECTED` больше не перекрывает `GATT Client Map Connections:1` с MAC часов.
+  Это устраняло реальную проблему «часы не подключены» в v2.0 и вызывало лишние нуджи.
+- Остановка больше не зависает на чтении `/proc/<pid>/cmdline`: все проверки cmdline идут
+  через `proc_cmdline_has` с тайм-аутом 1 с (stop и daemon shutdown).
+- Включает test-изменения universal MAC/APP, быстрый KSU Action, WebUI dashboard и атомарную
+  переходную статистику. Добавлены 6 regressions (PM/degraded + active GATT; compat итог 21/21).
+- WebUI: экран ожидания при открытии и долгих командах (selftest/reconnect/restart) с таймером;
+  анимация принудительно отрисовывается до запуска KSU exec (`nextPaint`), поэтому появляется
+  сразу без паузы. Управление разделено на группы «Служба», «Восстановление связи», «Режим»,
+  «Статистика», понятные подписи и пояснения (nudge, reconnect, BT reset). Статус часов отделён
+  от Classic Bluetooth: `STATE_DISCONNECTED` адаптера поясняется и не путается с BLE GATT.
+  Последние события свёрнуты по умолчанию, добавлена справка по терминам.
+- Локальный minor release по явному запросу; GitHub не изменялся.
+
 ## v2.0.0 (versionCode 4, 2026-12-21)
 - Безопасное завершение: daemon и notification trigger получили trap для восстановления
   временной локации и освобождения wake lock; `stop` дополнительно восстанавливает состояние

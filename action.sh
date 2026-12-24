@@ -1,4 +1,12 @@
 #!/system/bin/sh
-# KSU action button: status + force one evaluation tick (reconnect attempt)
+# KSU Action: fast read-only status; never starts a reconnect attempt.
 MODDIR=${0%/*}
-exec sh "$MODDIR/bin/hwblekeep" action
+echo "HwBleKeep quick status"
+if [ ! -r "$MODDIR/bin/hwblekeep" ]; then
+  echo "ERROR: CLI not found: $MODDIR/bin/hwblekeep"
+  exit 1
+fi
+sh "$MODDIR/bin/hwblekeep" action
+rc=$?
+echo "Action finished (exit=$rc)."
+exit "$rc"

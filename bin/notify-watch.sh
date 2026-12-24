@@ -1,6 +1,5 @@
 #!/system/bin/sh
-# hwblekeep event-driven watcher: blocks on notification_enqueue events and
-# triggers an immediate reconnect only when a real notification arrives.
+# Event-driven watcher: one blocking logcat stream, shell-only filtering, no awk.
 MODDIR=$(cd "$(dirname "$0")/.." && pwd)
 . "$MODDIR/bin/lib.sh"
 ensure_state
@@ -26,46 +25,32 @@ handle_event() {
   fi
 }
 
+filter_event() {
+  line=$1
+  case "$line" in *notification_enqueue*) ;; *) return 0 ;; esac
+  meta=${line#*\[}; [ "$meta" = "$line" ] && return 0
+  meta=${meta%%\]*}
+  old_ifs=$IFS; IFS=,; set -- $meta; IFS=$old_ifs
+  pkg=${3:-}
+  [ -n "$pkg" ] || return 0
+  case " $APP $NOTIFY_IGNORE_PKGS " in *" $pkg "*) return 0 ;; esac
+  case "$line" in *category=service*|*category=transport*) return 0 ;; esac
+  flags=0
+  case "$line" in
+    *flags=0x*)
+      hex=${line#*flags=}; hex=${hex%%[,\ ]*}
+      flags=$((hex)) 2>/dev/null || flags=0
+      ;;
+  esac
+  # ONGOING 0x2, FOREGROUND_SERVICE 0x40, GROUP_SUMMARY 0x200.
+  [ $((flags & 0x242)) -eq 0 ] || return 0
+  handle_event "$pkg"
+}
+
 while :; do
-  # awk filters noisy packages/flag-only updates before waking the shell loop.
-  logcat -b events -s notification_enqueue 2>/dev/null | awk -v ignore="$NOTIFY_IGNORE_PKGS" '
-    function hexval(h,   i, c, v, n) {
-      h = tolower(h); n = 0
-      for (i = 1; i <= length(h); i++) {
-        c = substr(h, i, 1)
-        v = index("0123456789abcdef", c) - 1
-        if (v < 0) return 0
-        n = n * 16 + v
-      }
-      return n
-    }
-    BEGIN {
-      n = split(ignore, a, /[ ,]+/)
-      for (i = 1; i <= n; i++) if (a[i] != "") ignored[a[i]] = 1
-    }
-    /notification_enqueue/ {
-      pkg = ""
-      if (match($0, /\[[0-9]+,-?[0-9]+,[^,]+/)) {
-        s = substr($0, RSTART, RLENGTH)
-        split(s, b, ",")
-        pkg = b[3]
-      }
-      if (pkg == "" || (pkg in ignored)) next
-      flags = 0
-      if (match($0, /flags=0x[0-9a-fA-F]+/)) {
-        f = substr($0, RSTART + 8, RLENGTH - 8)
-        flags = hexval(f)
-      }
-      # skip ONGOING (0x2), FOREGROUND_SERVICE (0x40), GROUP_SUMMARY (0x200)
-      if (flags % 4 >= 2) next
-      if (flags % 128 >= 64) next
-      if (int(flags / 512) % 2 == 1) next
-      if ($0 ~ /category=service/ || $0 ~ /category=transport/) next
-      print pkg
-      fflush()
-    }
-  ' | while IFS= read -r pkg; do
-    [ -n "$pkg" ] && handle_event "$pkg"
+  logcat -b events -s notification_enqueue 2>/dev/null | while IFS= read -r line; do
+    filter_event "$line"
   done
+  # logcat normally never exits; avoid a tight loop if the system logd restarts.
   sleep 5
 done

@@ -11,7 +11,7 @@ LOCKDIR=$STATE/eval.lock
 
 # defaults (overridden by /data/adb/hwblekeep/config.conf)
 MODE=balanced
-INTERVAL=600
+INTERVAL=1800
 OOM_ADJ=0
 ENABLE_PROTECT=0
 ENABLE_APPOP=0
@@ -32,24 +32,34 @@ ENABLE_BT_RESET=0
 BT_RESET_AFTER=1200
 BT_RESET_COOLDOWN=1800
 APP=com.huawei.health
-ACTIVITY=com.huawei.health/.MainActivity
-WATCH_ADDR=ba:56
+ACTIVITY=auto
+NUDGE_SERVICE=""
+NUDGE_ACTION=com.huawei.health.wear.golf.device_pull
+WATCH_ADDR=auto
+WATCH_NAME=""
 LOG=1
+
+. "$MODDIR/bin/stats.sh"
 
 ensure_state() {
   mkdir -p "$STATE" "$TRIGGER_DIR"
   if [ ! -f "$STATE/config.conf" ]; then
     cp "$MODDIR/config.conf" "$STATE/config.conf"
   else
-    # add new keys introduced by updates, keep user's values
-    tmp="$STATE/config.conf.tmp"
-    cp "$STATE/config.conf" "$tmp"
+    # Add only missing keys; unchanged config is neither rewritten nor scanned by grep.
+    known='|'; tmp=''
+    while IFS= read -r line; do
+      case "$line" in ''|'#'*) continue ;; esac
+      known="$known${line%%=*}|"
+    done < "$STATE/config.conf"
     while IFS= read -r line; do
       case "$line" in ''|'#'*) continue ;; esac
       k=${line%%=*}
-      grep -q "^$k=" "$tmp" 2>/dev/null || printf '%s\n' "$line" >> "$tmp"
+      case "$known" in *"|$k|"*) continue ;; esac
+      if [ -z "$tmp" ]; then tmp="$STATE/config.conf.tmp.$$"; cp "$STATE/config.conf" "$tmp"; fi
+      printf '%s\n' "$line" >> "$tmp"
     done < "$MODDIR/config.conf"
-    mv "$tmp" "$STATE/config.conf"
+    [ -z "$tmp" ] || mv "$tmp" "$STATE/config.conf"
   fi
   if [ ! -f "$STATE/.migrated_v12" ]; then
     # One-time v1.2.0 migration: drop legacy battery-hostile defaults.
@@ -64,6 +74,12 @@ ensure_state() {
       "$STATE/config.conf" 2>/dev/null
     echo 1 > "$STATE/.migrated_v12"
   fi
+  if [ ! -f "$STATE/.migrated_v211" ]; then
+    # v2.1.1: only the legacy default connected poll changes; retry policy is untouched.
+    old_interval=$(sed -n 's/^INTERVAL=\([0-9][0-9]*\).*/\1/p' "$STATE/config.conf" 2>/dev/null)
+    [ "$old_interval" != 600 ] || sed -i 's|^INTERVAL=.*|INTERVAL=1800           # connected-state health check, seconds|' "$STATE/config.conf"
+    echo 1 > "$STATE/.migrated_v211"
+  fi
   # shellcheck disable=SC1090
   . "$STATE/config.conf"
   # test hooks (optional env overrides)
@@ -74,6 +90,13 @@ ensure_state() {
   [ -n "$HW_LOCATION_MODE" ] && LOCATION_MODE=$HW_LOCATION_MODE
   [ -n "$HW_RETRY_SCHEDULE" ] && RETRY_SCHEDULE=$HW_RETRY_SCHEDULE
   [ -n "$HW_NOTIFY_DEBOUNCE" ] && NOTIFY_DEBOUNCE=$HW_NOTIFY_DEBOUNCE
+  [ "${HW_WATCH_ADDR+x}" = x ] && WATCH_ADDR=$HW_WATCH_ADDR
+  [ "${HW_WATCH_NAME+x}" = x ] && WATCH_NAME=$HW_WATCH_NAME
+  [ -n "$HW_APP" ] && APP=$HW_APP
+  [ -n "$HW_ACTIVITY" ] && ACTIVITY=$HW_ACTIVITY
+  [ -n "$HW_ENABLE_LOCATION" ] && ENABLE_LOCATION=$HW_ENABLE_LOCATION
+  [ -n "$HW_ENABLE_BT_RESET" ] && ENABLE_BT_RESET=$HW_ENABLE_BT_RESET
+  stats_init
   return 0
 }
 
@@ -87,64 +110,162 @@ log_msg() {
 }
 
 now_up() {
-  cut -d. -f1 /proc/uptime 2>/dev/null || date +%s
+  IFS=. read -r up _ < /proc/uptime 2>/dev/null && echo "$up" || date +%s
 }
 
 boot_id() {
-  cat /proc/sys/kernel/random/boot_id 2>/dev/null
+  IFS= read -r id < /proc/sys/kernel/random/boot_id 2>/dev/null && echo "$id"
+}
+
+bluetooth_dump() {
+  if [ "${BT_SNAPSHOT_SET:-0}" = "1" ]; then
+    printf '%s\n' "$BT_SNAPSHOT"
+  else
+    dumpsys bluetooth_manager 2>/dev/null
+  fi
+}
+
+package_dump() {
+  if [ "${PKG_SNAPSHOT_SET:-0}" = "1" ]; then
+    printf '%s\n' "$PKG_SNAPSHOT"
+  else
+    dumpsys package "$APP" 2>/dev/null
+  fi
+}
+
+app_probe() {
+  [ -n "${APP_PROBE_STATE:-}" ] && { echo "$APP_PROBE_STATE"; return; }
+  [ -n "$APP" ] || { echo missing; return; }
+  out=$(pm path "$APP" 2>&1); rc=$?
+  if printf '%s\n' "$out" | grep -q '^package:'; then
+    if [ "$(cat "$STATE/app.package" 2>/dev/null)" != "$APP" ]; then
+      tmp="$STATE/app.package.tmp.$$"; echo "$APP" > "$tmp" && mv "$tmp" "$STATE/app.package"
+    fi
+    echo installed; return
+  fi
+  if { [ "$rc" != 0 ] && [ -z "$out" ]; } || printf '%s\n' "$out" | grep -qi 'unknown package\|unable to find package\|package.*not found'; then
+    rm -f "$STATE/app.package"
+    echo missing; return
+  fi
+  # PackageManager can be unavailable briefly during early boot; retry once.
+  sleep 0.2 2>/dev/null || sleep 1
+  out=$(pm path "$APP" 2>&1)
+  if printf '%s\n' "$out" | grep -q '^package:'; then
+    tmp="$STATE/app.package.tmp.$$"; echo "$APP" > "$tmp" && mv "$tmp" "$STATE/app.package"
+    echo installed
+  else
+    echo unknown
+  fi
+}
+
+app_installed_cached() { [ "$(cat "$STATE/app.package" 2>/dev/null)" = "$APP" ]; }
+app_available() { [ "$(app_probe)" = installed ]; }
+
+clear_stale_app_degraded() {
+  current=$(cat "$STATE/degraded" 2>/dev/null)
+  case "$current" in
+    "app unavailable: $APP"|"app not installed: $APP"|"package manager unavailable: $APP")
+      [ "$(app_probe)" = installed ] && rm -f "$STATE/degraded" ;;
+  esac
 }
 
 app_pid() {
-  pidof "$APP" 2>/dev/null | awk '{print $1}'
+  pids=$(pidof "$APP" 2>/dev/null)
+  set -- $pids
+  [ "$#" -gt 0 ] && echo "$1"
 }
 
 get_location_mode() {
   settings get secure location_mode 2>/dev/null
 }
 
-# prints 1 if really connected to the watch: main process alive + live GATT
-# connection for watch address + adapter not globally disconnected.
-is_connected() {
+watch_filter_valid() {
+  case "$WATCH_ADDR" in ''|auto) return 0 ;; esac
+  old_ifs=$IFS; IFS=' ,'
+  set -- $WATCH_ADDR
+  IFS=$old_ifs
+  [ "$#" -gt 0 ] || return 1
+  found=0
+  for token in "$@"; do
+    if [ "${#token}" -ge 2 ] && [ "${#token}" -le 17 ] && printf '%s\n' "$token" | grep -q '^[0-9A-Fa-f:][0-9A-Fa-f:]*$'; then
+      found=1
+    fi
+  done
+  [ "$found" = 1 ]
+}
+
+# 1/0 = supported connected/disconnected; unknown = unsafe to run recovery.
+# Auto mode requires an actual MAC in the app's active GATT block, never an empty match.
+connection_state() {
+  watch_filter_valid || { echo unknown; return; }
   p=$(app_pid)
   [ -n "$p" ] || { echo 0; return; }
-  out=$(dumpsys bluetooth_manager 2>/dev/null | awk -v addr="$WATCH_ADDR" '
-    /^AdapterProperties/ { ap=1 }
-    ap && /ConnectionState:/ {
-      if (index($0, "STATE_DISCONNECTED")) adisc=1
-      ap=0
+  [ -n "$APP" ] || { echo unknown; return; }
+  bluetooth_dump | awk -v pkg="$APP" -v targets="$WATCH_ADDR" -v wantname="$WATCH_NAME" '
+    function wanted(mac,   i, t) {
+      for (i = 1; i <= n; i++) {
+        t = list[i]
+        if ((t in valid) && (t == mac || substr(mac, length(mac) - length(t) + 1) == t)) return 1
+      }
+      return 0
     }
-    /^GATT Client Map/ { map=1; next }
-    /^GATT Server Map/ { map=0 }
-    map && /^  com\.huawei\.health/ { app=1; next }
-    map && app && /^[[:space:]]*$/ { app=0; next }
-    map && app && /Connections:/ { c=$NF }
-    map && app {
-      l=tolower($0)
-      if (index(l, addr)) found=1
+    BEGIN {
+      targets = tolower(targets); wantname = tolower(wantname)
+      auto = (targets == "" || targets == "auto")
+      n = split(targets, list, /[ ,]+/)
+      for (i = 1; i <= n; i++) {
+        t = list[i]
+        if (length(t) >= 2 && length(t) <= 17 && t ~ /^[0-9a-f:]+$/ && !(t in valid)) { valid[t] = 1; valid_count++ }
+      }
+    }
+    # AdapterProperties.ConnectionState can be STATE_DISCONNECTED while an
+    # active BLE GATT client connection exists; trust the GATT block of the app.
+    /^GATT Client Map/ { map = 1; map_seen = 1; next }
+    /^GATT Server Map/ { map = 0; inapp = 0 }
+    map && $1 == pkg { inapp = 1; next }
+    map && inapp && /^[[:space:]]*$/ { inapp = 0; next }
+    map && inapp && /Connections:/ { c = $NF + 0; next }
+    map && inapp {
+      l = tolower($0)
+      if (wantname != "" && index(l, wantname) == 0) next
+      if (match(l, /[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]/)) {
+        mac = substr(l, RSTART, RLENGTH)
+        if (auto || wanted(mac)) found = 1
+      }
     }
     END {
-      if (adisc) print 0
-      else if (c+0 > 0 && found) print 1
+      if (!map_seen || (!auto && valid_count == 0)) print "unknown"
+      else if (c > 0 && found) print 1
       else print 0
     }
-  ')
-  echo "${out:-0}"
+  '
+}
+
+# Compatibility wrapper: an unsupported detector is never reported as connected.
+is_connected() {
+  [ "$(connection_state)" = "1" ] && echo 1 || echo 0
 }
 
 last_event() {
-  dumpsys bluetooth_manager 2>/dev/null | awk -v addr="$WATCH_ADDR" '
-    /Connection Events:/ { f=1; next }
+  case "$WATCH_ADDR" in ''|auto) echo auto; return ;; esac
+  bluetooth_dump | awk -v targets="$WATCH_ADDR" '
+    BEGIN { targets = tolower(targets); n = split(targets, list, /[ ,]+/) }
+    /Connection Events:/ { f = 1; next }
     f && /^[[:space:]]*$/ { exit }
-    f && index(tolower($0), addr) { print; exit }
+    f {
+      l = tolower($0)
+      for (i = 1; i <= n; i++) if (length(list[i]) >= 2 && index(l, list[i])) { print; exit }
+    }
   ' | sed 's/^[[:space:]]*//'
 }
 
 # prints: <scans_started> <none|active|suspended>
 scan_snapshot() {
-  dumpsys bluetooth_manager 2>/dev/null | awk '
-    /^GATT Scanner Map/ { sec=1; next }
+  app_available || { echo "0 unsupported"; return; }
+  bluetooth_dump | awk -v pkg="$APP" '
+    /^GATT Scanner Map/ { sec=1; sec_seen=1; next }
     /^GATT Client Map/ { sec=0; inapp=0; inblk=0 }
-    sec && /^  com\.huawei\.health( |$)/ { inapp=1; next }
+    sec && $1 == pkg { inapp=1; app_seen=1; next }
     sec && inapp && /^[[:space:]]*$/ { inapp=0; inblk=0; next }
     sec && inapp && /LE scans \(started\/stopped\)/ {
       line=$0
@@ -167,11 +288,12 @@ scan_snapshot() {
     sec && inapp && inblk && /Suspended Time:/ {
       for (i=1; i<=NF; i++) {
         if ($i == "Suspended") { sup=$(i+2)+0 }
-        if ($i == "Active") { act=$(i+5)+0 }
+        if ($i == "Active") { act=$(i+2)+0 }
       }
       next
     }
     END {
+      if (!sec_seen || !app_seen) { print 0, "unsupported"; exit }
       if (have) { ldur=dur; lres=res; lsup=sup; lact=act }
       st="none"
       if (have) {
@@ -186,8 +308,9 @@ scan_snapshot() {
 }
 
 scan_info() {
-  dumpsys bluetooth_manager 2>/dev/null | awk '
-    /^  com\.huawei\.health( |$)/ { f=1; next }
+  app_available || { echo unsupported; return; }
+  bluetooth_dump | awk -v pkg="$APP" '
+    $1 == pkg { f=1; next }
     f && /^[[:space:]]*$/ { exit }
     f && /Total number of results/ { r=$0 }
     f && /Suspended Time/ { s=$0 }
@@ -214,7 +337,9 @@ retry_delay() {
 
 next_wait() {
   now=$(now_up)
-  if [ "$(cat "$STATE/was_connected" 2>/dev/null)" = "1" ]; then
+  if [ -f "$STATE/degraded" ]; then
+    w=${INTERVAL:-600}
+  elif [ "$(cat "$STATE/was_connected" 2>/dev/null)" = "1" ]; then
     w=${INTERVAL:-600}
   else
     next=$(cat "$STATE/next_attempt_up" 2>/dev/null)
@@ -322,17 +447,187 @@ enable_location_tmp() {
   return 0
 }
 
+start_service_nudge() {
+  if [ -n "$NUDGE_SERVICE" ]; then
+    if [ -n "$NUDGE_ACTION" ]; then
+      am start-service -n "$NUDGE_SERVICE" -a "$NUDGE_ACTION" >/dev/null 2>&1
+    else
+      am start-service -n "$NUDGE_SERVICE" >/dev/null 2>&1
+    fi
+  elif [ -n "$NUDGE_ACTION" ]; then
+    # Let Android resolve the service in the configured package across app versions.
+    am start-service -p "$APP" -a "$NUDGE_ACTION" >/dev/null 2>&1
+  else
+    return 1
+  fi
+}
+
+resolve_launcher_component() {
+  if [ -n "$ACTIVITY" ] && [ "$ACTIVITY" != "auto" ]; then
+    printf '%s\n' "$ACTIVITY"
+    return 0
+  fi
+  out=$(cmd package resolve-activity --brief --user 0 \
+    -a android.intent.action.MAIN -c android.intent.category.LAUNCHER "$APP" 2>/dev/null)
+  comp=$(printf '%s\n' "$out" | awk -v p="$APP/" 'index($0,p)==1 && $0 !~ /[ \t]/ {c=$0} END{print c}')
+  [ -n "$comp" ] || return 1
+  printf '%s\n' "$comp"
+}
+
+# 'am' can exit 0 while printing an error; treat its output as failure.
+am_launch() {
+  if [ -n "$1" ]; then
+    out=$(am start --user 0 -n "$1" --activity-single-top 2>&1); rc=$?
+  else
+    out=$(am start --user 0 -p "$APP" -a android.intent.action.MAIN \
+      -c android.intent.category.LAUNCHER --activity-single-top 2>&1); rc=$?
+  fi
+  [ "$rc" = 0 ] || return 1
+  printf '%s\n' "$out" | grep -Eqi 'error|exception|not started' && return 1
+  return 0
+}
+
+# `monkey` enables system auto-rotate (accelerometer_rotation -> 1) as a side
+# effect; snapshot both rotation settings and restore them after launching.
+monkey_rotation_restore() {
+  changed=0
+  if [ -n "$MN_AR_PREV" ] && [ "$MN_AR_PREV" != null ]; then
+    cur=$(settings get system accelerometer_rotation 2>/dev/null)
+    if [ "$cur" != "$MN_AR_PREV" ]; then
+      settings put system accelerometer_rotation "$MN_AR_PREV" >/dev/null 2>&1 && changed=1
+    fi
+  fi
+  if [ -n "$MN_UR_PREV" ] && [ "$MN_UR_PREV" != null ]; then
+    cur=$(settings get system user_rotation 2>/dev/null)
+    if [ "$cur" != "$MN_UR_PREV" ]; then
+      settings put system user_rotation "$MN_UR_PREV" >/dev/null 2>&1 && changed=1
+    fi
+  fi
+  [ "$changed" = 1 ] && log_msg "monkey: auto-rotate settings restored (accelerometer_rotation=$MN_AR_PREV user_rotation=$MN_UR_PREV)"
+  return 0
+}
+
+monkey_launch() {
+  MN_AR_PREV=$(settings get system accelerometer_rotation 2>/dev/null)
+  MN_UR_PREV=$(settings get system user_rotation 2>/dev/null)
+  out=$(monkey -p "$APP" -c android.intent.category.LAUNCHER 1 2>&1); rc=$?
+  monkey_rotation_restore
+  [ "$rc" = 0 ] || return 1
+  printf '%s\n' "$out" | grep -Eqi 'no activities found|error|exception' && return 1
+  return 0
+}
+
+start_activity_nudge() {
+  if [ -n "$ACTIVITY" ] && [ "$ACTIVITY" != "auto" ]; then
+    am start --user 0 -n "$ACTIVITY" --activity-single-top >/dev/null 2>&1 && return 0
+  else
+    comp=$(resolve_launcher_component)
+    if [ -n "$comp" ] && am start --user 0 -n "$comp" --activity-single-top >/dev/null 2>&1; then
+      return 0
+    fi
+  fi
+  # Launcher intent avoids assuming .MainActivity in a particular Health version.
+  am start --user 0 -p "$APP" -a android.intent.action.MAIN -c android.intent.category.LAUNCHER --activity-single-top >/dev/null 2>&1
+}
+
+# Wait for a real PID and verify it survives startup; never trust 'am' exit code.
+launch_pid_status() {
+  w=${1:-6}; stable=${HW_LAUNCH_STABLE:-2}
+  p=""; i=0
+  while [ "$i" -lt "$w" ]; do
+    p=$(app_pid)
+    [ -n "$p" ] && break
+    sleep 1
+    i=$((i + 1))
+  done
+  [ -n "$p" ] || { echo "none"; return 1; }
+  [ "$stable" -gt 0 ] && sleep "$stable"
+  p2=$(app_pid)
+  if [ -n "$p2" ]; then echo "alive:$p2"; return 0; fi
+  echo "crash:$p"; return 2
+}
+
+# Move a broken LSPatch cache aside once (never delete app data).
+recover_lspatch_cache() {
+  cache=${HW_LSPATCH_CACHE:-/data/user/0/$APP/cache/lspatch}
+  [ -d "$cache" ] || return 1
+  now=$(now_up)
+  last=$(cat "$STATE/lspatch_recovery_up" 2>/dev/null || echo 0)
+  case "$last" in ''|*[!0-9]*) last=0 ;; esac
+  if [ "$last" -gt 0 ] && [ "$now" -ge "$last" ] && [ $((now - last)) -lt 21600 ]; then
+    log_msg "revive: lspatch cache recovery skipped (cooldown)"
+    return 1
+  fi
+  backup_dir=${HW_LSPATCH_BACKUP_DIR:-/data/local/tmp}
+  mkdir -p "$backup_dir" 2>/dev/null
+  dest="$backup_dir/hwblekeep-lspatch-backup-$(date +%s)"
+  [ -e "$dest" ] && dest="$dest.$$"
+  if mv "$cache" "$dest" 2>/dev/null; then
+    echo "$now" > "$STATE/lspatch_recovery_up"
+    echo "$dest" > "$STATE/lspatch_backup"
+    log_msg "revive: lspatch cache moved to backup=$dest"
+    return 0
+  fi
+  log_msg "revive: lspatch cache move failed"
+  return 1
+}
+
+# Bounded revive for a dead main process: explicit launcher component, then
+# implicit intent/monkey fallback, with PID verification and limited retries.
+do_revive() {
+  max=${HW_LAUNCH_RETRIES:-3}
+  wait_s=${HW_LAUNCH_WAIT:-6}
+  gap=${HW_LAUNCH_GAP:-5}
+  stats_event nudge "revive"
+  comp=$(resolve_launcher_component)
+  recovered=0
+  n=0
+  last="no-pid"
+  while [ "$n" -lt "$max" ]; do
+    n=$((n + 1))
+    via=""; launched=0
+    if [ -n "$comp" ] && am_launch "$comp"; then via="component:$comp"; launched=1; fi
+    if [ "$launched" = 0 ] && am_launch ""; then via="implicit"; launched=1; fi
+    if [ "$launched" = 0 ] && monkey_launch; then via="monkey"; launched=1; fi
+    if [ "$launched" = 0 ]; then
+      last="launch-command-failed"
+    else
+      res=$(launch_pid_status "$wait_s")
+      case "$res" in
+        alive:*)
+          log_msg "revive: started pid=${res#alive:} via=$via attempt=$n"
+          return 0 ;;
+        crash:*) last="crashed-after-start" ;;
+        *) last="no-pid" ;;
+      esac
+    fi
+    if [ "$launched" = 1 ] && [ "$recovered" = 0 ]; then
+      recovered=1
+      if recover_lspatch_cache; then
+        [ "$n" -lt "$max" ] && sleep "$gap"
+        continue
+      fi
+    fi
+    [ "$n" -lt "$max" ] && sleep "$gap"
+  done
+  log_msg "revive: failed pid=dead attempts=$max reason=$last${comp:+ component=$comp}"
+  return 1
+}
+
 do_nudge() {
+  app_state=$(app_probe)
+  [ "$app_state" = installed ] || { log_msg "nudge: skipped (app $app_state: $APP)"; return 1; }
+  stats_event nudge "$NUDGE_METHOD"
   case "$NUDGE_METHOD" in
     service)
-      am start-service -n "$APP/.receiver.PullPackageService" -a com.huawei.health.wear.golf.device_pull >/dev/null 2>&1
+      start_service_nudge
       ;;
     both)
-      am start-service -n "$APP/.receiver.PullPackageService" -a com.huawei.health.wear.golf.device_pull >/dev/null 2>&1
-      am start -n "$ACTIVITY" --activity-single-top >/dev/null 2>&1
+      start_service_nudge
+      start_activity_nudge
       ;;
     *)
-      am start -n "$ACTIVITY" --activity-single-top >/dev/null 2>&1
+      start_activity_nudge
       ;;
   esac
 }
@@ -344,14 +639,27 @@ acquire_attempt_wake() {
   echo "$name" > "$STATE/attempt_wake" 2>/dev/null
   echo "$name" > /sys/power/wake_lock 2>/dev/null || true
   # Detached watchdog: releases the lock even if the attempt process is killed.
+  # It records its own PID because setsid may fork; we then own the whole group.
+  rm -f "$STATE/attempt_wake_pid" "$STATE/attempt_wake_pid.tmp"
+  cmd="echo \$\$ > '$STATE/attempt_wake_pid.tmp'; mv '$STATE/attempt_wake_pid.tmp' '$STATE/attempt_wake_pid'; sleep $WAKE_LOCK_SECS; echo '$name' > /sys/power/wake_unlock 2>/dev/null"
   if command -v setsid >/dev/null 2>&1; then
-    setsid sh -c "sleep $WAKE_LOCK_SECS; echo '$name' > /sys/power/wake_unlock 2>/dev/null" >/dev/null 2>&1 < /dev/null &
+    setsid sh -c "$cmd" >/dev/null 2>&1 < /dev/null &
   else
-    ( sleep "$WAKE_LOCK_SECS"; echo "$name" > /sys/power/wake_unlock 2>/dev/null ) >/dev/null 2>&1 < /dev/null &
+    sh -c "$cmd" >/dev/null 2>&1 < /dev/null &
   fi
+  i=0
+  while [ ! -f "$STATE/attempt_wake_pid" ] && [ "$i" -lt 10 ]; do
+    sleep 0.1 2>/dev/null || sleep 1
+    i=$((i + 1))
+  done
 }
 
 release_attempt_wake() {
+  wp=$(cat "$STATE/attempt_wake_pid" 2>/dev/null)
+  if [ -n "$wp" ] && proc_cmdline_has "$wp" "hwblekeep-attempt"; then
+    kill -TERM -"$wp" 2>/dev/null || kill -TERM "$wp" 2>/dev/null || true
+  fi
+  rm -f "$STATE/attempt_wake_pid" "$STATE/attempt_wake_pid.tmp"
   name=$(cat "$STATE/attempt_wake" 2>/dev/null)
   if [ -n "$name" ]; then
     echo "$name" > /sys/power/wake_unlock 2>/dev/null || true
@@ -375,6 +683,8 @@ wait_connected() {
 # location only if the app really scans and its scan is suspended.
 do_attempt() {
   down=${1:-0}
+  app_state=$(app_probe)
+  [ "$app_state" = installed ] || { log_msg "attempt: skipped (app $app_state: $APP)"; return 1; }
   pid=$(app_pid)
   if [ -z "$pid" ] && [ "$ENABLE_REVIVE" != "1" ]; then
     log_msg "attempt: skipped (main process dead, ENABLE_REVIVE=0)"
@@ -384,6 +694,7 @@ do_attempt() {
     log_msg "attempt: skipped (alive, ENABLE_NUDGE=0)"
     return 1
   fi
+  stats_event attempt "down=${down}s"
   echo $$ > "$STATE/attempt_pid"
   boot_id > "$STATE/attempt_boot"
   acquire_attempt_wake
@@ -392,9 +703,14 @@ do_attempt() {
   s_before=$(echo "$snap" | awk '{print $1+0}')
   log_msg "attempt: down=${down}s pid=${pid:-dead} loc=$loc scans=$s_before${HW_TRIGGER:+ trigger=$HW_TRIGGER}"
 
-  do_nudge
+  if [ -z "$pid" ]; then
+    do_revive
+  else
+    do_nudge
+  fi
   if wait_connected "$NUDGE_WAIT"; then
     log_msg "attempt: reconnected without touching location (wait=${NUDGE_WAIT}s)"
+    stats_event success "reconnected without location"
     rm -f "$STATE/attempt_pid" "$STATE/attempt_boot"
     release_attempt_wake
     return 0
@@ -428,8 +744,10 @@ do_attempt() {
             rm -f "$STATE/attempt_pid" "$STATE/attempt_boot"
             release_attempt_wake
             if [ "$(is_connected)" = "1" ]; then
+              stats_event success "reconnected with temporary location"
               return 0
             fi
+            stats_event failure "link lost after location grace"
             return 1
           fi
           log_msg "attempt: still down after ${LOCATION_WAIT}s with location -> restoring"
@@ -442,6 +760,7 @@ do_attempt() {
     esac
   fi
 
+  stats_event failure "reconnect attempt failed"
   rm -f "$STATE/attempt_pid" "$STATE/attempt_boot"
   release_attempt_wake
   return 1
@@ -494,6 +813,17 @@ eval_once() {
   return $rc
 }
 
+set_degraded() {
+  reason=$1
+  if [ "$(cat "$STATE/degraded" 2>/dev/null)" != "$reason" ]; then
+    log_msg "degraded: $reason"
+    stats_event degraded "$reason"
+  fi
+  echo "$reason" > "$STATE/degraded"
+  rm -f "$STATE/disc_since_up" "$STATE/next_attempt_up" "$STATE/attempt_no"
+  echo 0 > "$STATE/was_connected"
+}
+
 _eval_once() {
   force=$1
   now=$(now_up)
@@ -512,10 +842,27 @@ _eval_once() {
     fi
   fi
 
+  # A live package process proves installation; avoid a PackageManager round-trip
+  # on every healthy connected tick. Dead-process paths retain full PM probing.
   pid=$(app_pid)
+  if [ -n "$pid" ]; then app_state=installed; else app_state=$(app_probe); fi
+  if [ "$app_state" != installed ]; then
+    if [ "$app_state" = missing ]; then
+      set_degraded "app not installed: $APP"
+    else
+      set_degraded "package manager unavailable: $APP"
+    fi
+    return 0
+  fi
+  conn=$(connection_state)
+  if [ "$conn" = "unknown" ]; then
+    set_degraded "unsupported Bluetooth/GATT state or invalid watch filter"
+    return 0
+  fi
+  rm -f "$STATE/degraded"
   [ -n "$pid" ] && protect_pid "$pid"
-  conn=$(is_connected)
   if [ "$conn" = "1" ]; then
+    stats_observe 1
     rm -f "$STATE/disc_since_up" "$STATE/next_attempt_up" "$STATE/attempt_no"
     [ "$(cat "$STATE/loc_owned" 2>/dev/null)" = "1" ] && restore_location
     if [ "$(cat "$STATE/was_connected" 2>/dev/null)" != "1" ]; then
@@ -524,7 +871,8 @@ _eval_once() {
     fi
     return 0
   fi
-  echo 0 > "$STATE/was_connected"
+  [ "$(cat "$STATE/was_connected" 2>/dev/null)" = "0" ] || echo 0 > "$STATE/was_connected"
+  stats_observe 0
 
   if [ ! -f "$STATE/disc_since_up" ]; then
     echo "$now" > "$STATE/disc_since_up"
@@ -565,6 +913,7 @@ _eval_once() {
     lastb=$(cat "$STATE/last_bt_reset_up" 2>/dev/null || echo 0)
     if [ "$force" = "force" ] || [ $((now - lastb)) -ge "$BT_RESET_COOLDOWN" ]; then
       log_msg "bt reset: disconnected ${down}s"
+      stats_event bt_reset "disconnected ${down}s"
       echo "$now" > "$STATE/last_bt_reset_up"
       bt_reset
     fi
@@ -572,10 +921,16 @@ _eval_once() {
   return 0
 }
 
+proc_cmdline_has() {
+  p=$1; pattern=$2
+  [ -n "$p" ] && [ -r "/proc/$p/cmdline" ] || return 1
+  timeout 1 cat "/proc/$p/cmdline" 2>/dev/null | tr '\0' ' ' | grep -q "$pattern"
+}
+
 wake_daemon() {
   sp=$(cat "$STATE/sleep.pid" 2>/dev/null)
   [ -n "$sp" ] || return 0
-  if [ -r "/proc/$sp/cmdline" ] && tr '\0' ' ' < "/proc/$sp/cmdline" 2>/dev/null | grep -q "sleep"; then
+  if proc_cmdline_has "$sp" "sleep"; then
     kill "$sp" 2>/dev/null || true
   fi
   return 0
@@ -583,14 +938,14 @@ wake_daemon() {
 
 daemon_pid() {
   p=$(cat "$PIDFILE" 2>/dev/null)
-  if [ -n "$p" ] && [ -r "/proc/$p/cmdline" ] && tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null | grep -q "daemon.sh"; then
+  if proc_cmdline_has "$p" "daemon.sh"; then
     echo "$p"
   fi
 }
 
 notify_pid() {
   p=$(cat "$NOTIFY_PIDFILE" 2>/dev/null)
-  if [ -n "$p" ] && [ -r "/proc/$p/cmdline" ] && tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null | grep -q "notify-watch.sh"; then
+  if proc_cmdline_has "$p" "notify-watch.sh"; then
     echo "$p"
   fi
 }
@@ -624,10 +979,11 @@ stop_notify_watch() {
 }
 
 start_daemon() {
-  stop_daemon quiet
   ensure_state
   cleanup_legacy_exemptions
   if [ -z "$(daemon_pid)" ]; then
+    # Clean stale state only; an already running daemon is left untouched.
+    stop_daemon quiet
     if command -v setsid >/dev/null 2>&1; then
       setsid sh "$MODDIR/bin/daemon.sh" >/dev/null 2>&1 < /dev/null &
     elif command -v nohup >/dev/null 2>&1; then
@@ -642,7 +998,7 @@ start_daemon() {
 
 trigger_pid() {
   p=$1
-  if [ -n "$p" ] && [ -r "/proc/$p/cmdline" ] && tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null | grep -q "notify-trigger.sh"; then
+  if proc_cmdline_has "$p" "notify-trigger.sh"; then
     echo "$p"
   fi
 }
@@ -676,7 +1032,7 @@ stop_daemon() {
     sp=$(cat "$STATE/sleep.pid" 2>/dev/null)
     kill -TERM -- "-$p" 2>/dev/null || true
     kill -TERM "$p" 2>/dev/null || true
-    if [ -n "$sp" ] && [ -r "/proc/$sp/cmdline" ] && tr '\0' ' ' < "/proc/$sp/cmdline" 2>/dev/null | grep -q "sleep"; then
+    if proc_cmdline_has "$sp" "sleep"; then
       kill -TERM "$sp" 2>/dev/null || true
     fi
     i=0

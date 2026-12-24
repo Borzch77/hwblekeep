@@ -10,7 +10,7 @@ usage: sh $MODDIR/bin/hwblekeep <command>
   status            show link/process/daemon/timers state
   check [--force]   run one evaluation tick (--force runs attempt now)
   nudge             immediately start reconnect nudge
-  action            status + forced tick (KSU action button)
+  action            quick read-only status (KSU action button)
   mode <m>          minimal | balanced | aggressive (rewrites config, restarts)
   start | stop | restart
   test [live]       self-test; "live" also runs a real reconnect attempt if down
@@ -40,7 +40,7 @@ apply_preset() {
 }
 
 print_status() {
-  pid=$(app_pid); dp=$(daemon_pid); np=$(notify_pid); conn=$(is_connected)
+  pid=$(app_pid); dp=$(daemon_pid); np=$(notify_pid); conn=$(connection_state)
   ver=$(sed -n 's/^version=//p' "$MODDIR/module.prop" 2>/dev/null | head -n1)
   adj="-"
   [ -n "$pid" ] && adj=$(cat "/proc/$pid/oom_score_adj" 2>/dev/null)
@@ -60,8 +60,12 @@ print_status() {
     timer="disconnected=no"
   fi
   echo "hwblekeep ${ver:-?} mode=$MODE daemon=${dp:-stopped} notify_watch=${np:-stopped} interval=${INTERVAL}s"
-  echo "app=$APP pid=${pid:-dead} adj=$adj"
-  echo "watch=$WATCH_ADDR connected=$conn (pid+gatt) event=$(last_event)"
+  app_state=$(app_probe); installed=0
+  [ "$app_state" = installed ] && installed=1
+  [ "$app_state" = unknown ] && app_installed_cached && installed=1
+  clear_stale_app_degraded
+  echo "app=$APP installed=$installed pm_state=$app_state pid=${pid:-dead} adj=$adj"
+  echo "watch=${WATCH_ADDR:-auto} name=${WATCH_NAME:-any} connected=$conn (pid+gatt) event=$(last_event) degraded=$(cat "$STATE/degraded" 2>/dev/null || echo no)"
   echo "scan_state=$st scans_started=${started:-0} info=$(scan_info)"
   echo "location_mode=$(get_location_mode) loc_owned=$(cat "$STATE/loc_owned" 2>/dev/null || echo 0)"
   echo "timers: $timer retry_schedule='$RETRY_SCHEDULE' debounce=${NOTIFY_DEBOUNCE}s"
@@ -78,7 +82,7 @@ cmd_test() {
 
   [ "$(id -u)" = "0" ] && ok "root uid=0" || no "root required (uid=$(id -u))"
   missing=0
-  for f in module.prop service.sh bin/daemon.sh bin/lib.sh bin/hwblekeep bin/notify-watch.sh bin/notify-trigger.sh config.conf; do
+  for f in module.prop service.sh bin/daemon.sh bin/lib.sh bin/hwblekeep bin/notify-watch.sh bin/notify-trigger.sh bin/stats.sh bin/webui.sh webroot/index.html config.conf; do
     [ -f "$MODDIR/$f" ] || { missing=1; no "missing $f"; }
   done
   [ "$missing" = 0 ] && ok "module files present ($MODDIR)"
@@ -91,9 +95,10 @@ cmd_test() {
     && info "appops RUN_ANY_IN_BACKGROUND allow (ENABLE_APPOP=$ENABLE_APPOP)" || ok "appops exemption not forced"
 
   pid=$(app_pid)
-  c=$(is_connected)
+  c=$(connection_state)
   case "$c" in
     0|1) ok "connection detection works (connected=$c, gatt-based)" ;;
+    unknown) ok "connection detector safely degraded (unsupported/config)" ;;
     *) no "connection detection returned '$c'" ;;
   esac
   if [ -z "$pid" ] && [ "$c" != "0" ]; then no "dead process reported connected"; fi
@@ -103,7 +108,7 @@ cmd_test() {
   started=$(echo "$snap" | awk '{print $1}')
   st=$(echo "$snap" | awk '{print $2}')
   case "$st" in
-    none|active|suspended) ok "scan detector: started=$started state=$st" ;;
+    none|active|suspended|unsupported) ok "scan detector: started=$started state=$st" ;;
     *) no "scan detector invalid: '$snap'" ;;
   esac
 
@@ -174,7 +179,8 @@ case "$cmd" in
   nudge)
     do_nudge; echo "nudge sent ($NUDGE_METHOD)" ;;
   action)
-    eval_once force; print_status ;;
+    echo "Action: read-only status; no reconnect attempt."
+    print_status ;;
   mode)
     apply_preset "$1" || exit 1
     ensure_state
