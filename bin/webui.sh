@@ -63,6 +63,9 @@ web_status() {
   field app "$APP"; printf ','; number app_installed "$installed"; printf ','; field app_pm_state "$app_state"; printf ','; field app_version "${version_name:-unknown}"; printf ','
   field activity "$ACTIVITY"; printf ','; field activity_state "$activity_state"; printf ','
   field mode "$MODE"; printf ','; number interval "$INTERVAL"; printf ','; field retry_schedule "$RETRY_SCHEDULE"; printf ','
+  field eco_state "$(cat "$STATE/fsm_state" 2>/dev/null || echo unknown)"; printf ','
+  number screen_on "$([ "$(cat "$STATE/screen_on" 2>/dev/null)" = 0 ] && echo 0 || echo 1)"; printf ','
+  number idle_hold "$IDLE_HOLD"; printf ','; field idle_retry_schedule "$IDLE_RETRY_SCHEDULE"; printf ','
   number location_enabled "$ENABLE_LOCATION"; printf ','; number bt_reset_enabled "$ENABLE_BT_RESET"; printf ','
   field location_mode "$(get_location_mode)"; printf ','; number location_owned "$([ "$(cat "$STATE/loc_owned" 2>/dev/null)" = 1 ] && echo 1 || echo 0)"; printf ','
   field bluetooth_state "${bt_state:-unknown}"; printf ','; field degraded "${degraded:-no}"; printf ','
@@ -101,10 +104,10 @@ web_action() {
     selftest)
       out=$(timeout 25 sh "$MODDIR/bin/hwblekeep" test 2>&1); rc=$?; web_result "$rc" "$out" ;;
     reconnect)
-      out=$(HW_ENABLE_LOCATION=0 HW_ENABLE_BT_RESET=0 HW_NUDGE_WAIT=20 timeout 30 sh -c 'MODDIR=$1; . "$1/bin/lib.sh"; ensure_state; eval_once force nowait' sh "$MODDIR" 2>&1)
-      rc=$?; web_result "$rc" "Safe reconnect (location/BT reset disabled).\n$out" ;;
+      out=$(HW_MANUAL=1 HW_ENABLE_LOCATION=0 HW_ENABLE_BT_RESET=0 HW_NUDGE_WAIT=20 timeout 30 sh -c 'MODDIR=$1; . "$1/bin/lib.sh"; ensure_state; eval_once force nowait' sh "$MODDIR" 2>&1)
+      rc=$?; web_result "$rc" "Manual safe reconnect (location/BT reset disabled).\n$out" ;;
     mode)
-      case "$arg" in minimal|balanced|aggressive) ;; *) return 64 ;; esac
+      case "$arg" in eco|minimal|balanced|aggressive) ;; *) return 64 ;; esac
       out=$(timeout 20 sh "$MODDIR/bin/hwblekeep" mode "$arg" 2>&1); rc=$?; web_result "$rc" "$out" ;;
     stats_reset)
       out=$(stats_reset 2>&1); rc=$?; web_result "$rc" "Statistics reset at $(date '+%Y-%m-%d %H:%M:%S')" ;;

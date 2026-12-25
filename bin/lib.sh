@@ -10,22 +10,31 @@ TRIGGER_DIR=$STATE/triggers
 LOCKDIR=$STATE/eval.lock
 
 # defaults (overridden by /data/adb/hwblekeep/config.conf)
-MODE=balanced
-INTERVAL=1800
+MODE=eco
+INTERVAL=0
 OOM_ADJ=0
 ENABLE_PROTECT=0
 ENABLE_APPOP=0
 ENABLE_PERMS=0
-ENABLE_LOCATION=1
+ENABLE_LOCATION=0
 LOCATION_MODE=2
 LOCATION_GRACE=5
 LOCATION_WAIT=45
 NUDGE_WAIT=90
-NUDGE_METHOD=activity
-ENABLE_NOTIFY_WATCH=1
+NUDGE_METHOD=none
+ENABLE_NOTIFY_WATCH=0
 NOTIFY_DEBOUNCE=20
 NOTIFY_IGNORE_PKGS="com.huawei.health com.nb4a llc.itdev.incy anddea.youtube"
 RETRY_SCHEDULE="60 300 900 1800 3600"
+# eco state machine (event-driven, screen-off only)
+IDLE_HOLD=60
+IDLE_VERIFY=15
+IDLE_GAP=5
+IDLE_RETRY_SCHEDULE="900 1800 3600 7200"
+SCREEN_RECHECK=120
+ENABLE_TRIM=0
+TRIM_INTERVAL=43200
+TRIM_RSS_KB=180000
 ENABLE_REVIVE=1
 ENABLE_NUDGE=1
 ENABLE_BT_RESET=0
@@ -80,10 +89,29 @@ ensure_state() {
     [ "$old_interval" != 600 ] || sed -i 's|^INTERVAL=.*|INTERVAL=1800           # connected-state health check, seconds|' "$STATE/config.conf"
     echo 1 > "$STATE/.migrated_v211"
   fi
+  if [ ! -f "$STATE/.migrated_v400" ]; then
+    # v4.0.0 eco: migrate the untouched v3 template defaults to event-driven idle-only mode.
+    m_mode=$(sed -n 's/^MODE=\([a-z]*\).*/\1/p' "$STATE/config.conf" 2>/dev/null)
+    m_watch=$(sed -n 's/^ENABLE_NOTIFY_WATCH=\([0-9]*\).*/\1/p' "$STATE/config.conf" 2>/dev/null)
+    if [ "$m_mode" = balanced ] && [ "$m_watch" = 1 ]; then
+      sed -i \
+        -e 's|^MODE=.*|MODE=eco|' \
+        -e 's|^ENABLE_NOTIFY_WATCH=.*|ENABLE_NOTIFY_WATCH=0|' \
+        -e 's|^ENABLE_LOCATION=.*|ENABLE_LOCATION=0|' \
+        -e 's|^NUDGE_METHOD=.*|NUDGE_METHOD=none|' \
+        "$STATE/config.conf" 2>/dev/null
+    fi
+    echo 1 > "$STATE/.migrated_v400"
+  fi
   # shellcheck disable=SC1090
   . "$STATE/config.conf"
   # test hooks (optional env overrides)
   [ -n "$HW_INTERVAL" ] && INTERVAL=$HW_INTERVAL
+  [ -n "$HW_IDLE_HOLD" ] && IDLE_HOLD=$HW_IDLE_HOLD
+  [ -n "$HW_IDLE_VERIFY" ] && IDLE_VERIFY=$HW_IDLE_VERIFY
+  [ -n "$HW_IDLE_GAP" ] && IDLE_GAP=$HW_IDLE_GAP
+  [ -n "$HW_IDLE_RETRY_SCHEDULE" ] && IDLE_RETRY_SCHEDULE=$HW_IDLE_RETRY_SCHEDULE
+  [ -n "$HW_SCREEN_RECHECK" ] && SCREEN_RECHECK=$HW_SCREEN_RECHECK
   [ -n "$HW_NUDGE_WAIT" ] && NUDGE_WAIT=$HW_NUDGE_WAIT
   [ -n "$HW_LOCATION_WAIT" ] && LOCATION_WAIT=$HW_LOCATION_WAIT
   [ -n "$HW_LOCATION_GRACE" ] && LOCATION_GRACE=$HW_LOCATION_GRACE
@@ -244,6 +272,52 @@ connection_state() {
 # Compatibility wrapper: an unsupported detector is never reported as connected.
 is_connected() {
   [ "$(connection_state)" = "1" ] && echo 1 || echo 0
+}
+
+# True only when the display is definitely not awake; unknown counts as awake
+# so the module never launches anything while the user may be active.
+screen_is_off() {
+  out=$(dumpsys power 2>/dev/null | grep -m1 'mWakefulness=')
+  case "$out" in
+    *Awake*) return 1 ;;
+    *Asleep*|*Dozing*|*Dreaming*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# Eco idle backoff: 15m -> 30m -> 1h -> 2h (cap, last value repeats).
+eco_retry_delay() {
+  n=${1:-1}
+  i=0; last=900
+  for v in $IDLE_RETRY_SCHEDULE; do
+    i=$((i + 1)); last=$v
+    [ "$n" -le "$i" ] && { echo "$v"; return 0; }
+  done
+  echo "$last"
+}
+
+# Return to launcher after an idle launch so unlock never shows Health.
+eco_home() {
+  am start --user 0 -a android.intent.action.MAIN -c android.intent.category.HOME --activity-single-top >/dev/null 2>&1
+}
+
+# Optional memory trim: only screen off, charging, high RSS; never kills.
+eco_trim_once() {
+  [ "$ENABLE_TRIM" = "1" ] || return 0
+  pid=$(app_pid); [ -n "$pid" ] || return 0
+  screen_is_off || return 0
+  charged=0
+  for f in /sys/class/power_supply/*/online; do
+    [ -f "$f" ] || continue
+    IFS= read -r v < "$f" 2>/dev/null
+    [ "$v" = "1" ] && { charged=1; break; }
+  done
+  [ "$charged" = 1 ] || return 0
+  rss=$(awk '/VmRSS:/{print $2}' "/proc/$pid/status" 2>/dev/null)
+  [ -n "$rss" ] && [ "$rss" -ge "${TRIM_RSS_KB:-180000}" ] || return 0
+  am send-trim-memory "$pid" COMPLETE >/dev/null 2>&1
+  log_msg "trim: COMPLETE sent pid=$pid rss=${rss}kB"
+  return 0
 }
 
 last_event() {
@@ -617,6 +691,15 @@ do_revive() {
 do_nudge() {
   app_state=$(app_probe)
   [ "$app_state" = installed ] || { log_msg "nudge: skipped (app $app_state: $APP)"; return 1; }
+  case "$NUDGE_METHOD" in
+    none)
+      # Eco: a live process is never touched in the background; only a manual command may nudge.
+      [ "${HW_MANUAL:-0}" = "1" ] || { log_msg "nudge: skipped (eco, manual command required)"; return 1; }
+      stats_event nudge "activity-manual"
+      start_activity_nudge
+      return $?
+      ;;
+  esac
   stats_event nudge "$NUDGE_METHOD"
   case "$NUDGE_METHOD" in
     service)
@@ -632,33 +715,13 @@ do_nudge() {
   esac
 }
 
-WAKE_LOCK_SECS=200
-
+# v4.0.0: no wake locks for attempts (economy); keep API for cleanup/traps.
 acquire_attempt_wake() {
-  name="hwblekeep-attempt-$$"
-  echo "$name" > "$STATE/attempt_wake" 2>/dev/null
-  echo "$name" > /sys/power/wake_lock 2>/dev/null || true
-  # Detached watchdog: releases the lock even if the attempt process is killed.
-  # It records its own PID because setsid may fork; we then own the whole group.
   rm -f "$STATE/attempt_wake_pid" "$STATE/attempt_wake_pid.tmp"
-  cmd="echo \$\$ > '$STATE/attempt_wake_pid.tmp'; mv '$STATE/attempt_wake_pid.tmp' '$STATE/attempt_wake_pid'; sleep $WAKE_LOCK_SECS; echo '$name' > /sys/power/wake_unlock 2>/dev/null"
-  if command -v setsid >/dev/null 2>&1; then
-    setsid sh -c "$cmd" >/dev/null 2>&1 < /dev/null &
-  else
-    sh -c "$cmd" >/dev/null 2>&1 < /dev/null &
-  fi
-  i=0
-  while [ ! -f "$STATE/attempt_wake_pid" ] && [ "$i" -lt 10 ]; do
-    sleep 0.1 2>/dev/null || sleep 1
-    i=$((i + 1))
-  done
+  return 0
 }
 
 release_attempt_wake() {
-  wp=$(cat "$STATE/attempt_wake_pid" 2>/dev/null)
-  if [ -n "$wp" ] && proc_cmdline_has "$wp" "hwblekeep-attempt"; then
-    kill -TERM -"$wp" 2>/dev/null || kill -TERM "$wp" 2>/dev/null || true
-  fi
   rm -f "$STATE/attempt_wake_pid" "$STATE/attempt_wake_pid.tmp"
   name=$(cat "$STATE/attempt_wake" 2>/dev/null)
   if [ -n "$name" ]; then
@@ -936,6 +999,15 @@ wake_daemon() {
   return 0
 }
 
+# Zero-spawn wake for the watcher: read PID/comm with builtins, kill is a builtin.
+wake_daemon_fast() {
+  IFS= read -r sp < "$STATE/sleep.pid" 2>/dev/null || return 0
+  [ -n "$sp" ] || return 0
+  IFS= read -r comm < "/proc/$sp/comm" 2>/dev/null || return 0
+  [ "$comm" = "sleep" ] && kill "$sp" 2>/dev/null
+  return 0
+}
+
 daemon_pid() {
   p=$(cat "$PIDFILE" 2>/dev/null)
   if proc_cmdline_has "$p" "daemon.sh"; then
@@ -943,21 +1015,23 @@ daemon_pid() {
   fi
 }
 
-notify_pid() {
+watch_pid() {
   p=$(cat "$NOTIFY_PIDFILE" 2>/dev/null)
-  if proc_cmdline_has "$p" "notify-watch.sh"; then
+  if proc_cmdline_has "$p" "event-watch.sh"; then
     echo "$p"
   fi
 }
+notify_pid() { watch_pid; }
 
 start_notify_watch() {
-  [ "$ENABLE_NOTIFY_WATCH" = "1" ] || return 0
-  [ -f "$MODDIR/bin/notify-watch.sh" ] || return 0
-  if [ -n "$(notify_pid)" ]; then return 0; fi
+  # One event watcher (logcat events C-filter) runs regardless of the legacy
+  # ENABLE_NOTIFY_WATCH flag (which only controlled notification_enqueue).
+  [ -f "$MODDIR/bin/event-watch.sh" ] || return 0
+  if [ -n "$(watch_pid)" ]; then return 0; fi
   if command -v setsid >/dev/null 2>&1; then
-    setsid sh "$MODDIR/bin/notify-watch.sh" >/dev/null 2>&1 < /dev/null &
+    setsid sh "$MODDIR/bin/event-watch.sh" >/dev/null 2>&1 < /dev/null &
   else
-    ( sh "$MODDIR/bin/notify-watch.sh" >/dev/null 2>&1 < /dev/null & )
+    ( sh "$MODDIR/bin/event-watch.sh" >/dev/null 2>&1 < /dev/null & )
   fi
   sleep 1
 }

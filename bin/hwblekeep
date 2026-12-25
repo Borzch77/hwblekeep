@@ -7,11 +7,11 @@ usage() {
   cat <<EOF
 hwblekeep - Huawei Health BLE keeper
 usage: sh $MODDIR/bin/hwblekeep <command>
-  status            show link/process/daemon/timers state
-  check [--force]   run one evaluation tick (--force runs attempt now)
-  nudge             immediately start reconnect nudge
+  status            show link/process/daemon/eco state
+  check [--force]   manual evaluation tick (--force = manual reconnect now)
+  nudge             manual reconnect nudge (command only)
   action            quick read-only status (KSU action button)
-  mode <m>          minimal | balanced | aggressive (rewrites config, restarts)
+  mode <m>          eco | minimal | balanced | aggressive (rewrites config, restarts)
   start | stop | restart
   test [live]       self-test; "live" also runs a real reconnect attempt if down
   log [n]           tail daemon log
@@ -22,20 +22,25 @@ set_cfg() { sed -i "s|^$1=.*|$1=$2|" "$STATE/config.conf" 2>/dev/null; }
 
 apply_preset() {
   case "$1" in
-    minimal|balanced|aggressive) ;;
-    *) echo "unknown mode: $1 (minimal|balanced|aggressive)"; return 1 ;;
+    eco|minimal|balanced|aggressive) ;;
+    *) echo "unknown mode: $1 (eco|minimal|balanced|aggressive)"; return 1 ;;
   esac
   cp "$MODDIR/config.conf" "$STATE/config.conf"
   case "$1" in
+    eco)
+      set_cfg MODE eco; set_cfg ENABLE_PROTECT 0; set_cfg ENABLE_APPOP 0; set_cfg ENABLE_PERMS 0
+      set_cfg ENABLE_LOCATION 0; set_cfg ENABLE_BT_RESET 0; set_cfg ENABLE_NOTIFY_WATCH 0
+      set_cfg NUDGE_METHOD none ;;
     minimal)
       set_cfg MODE minimal; set_cfg ENABLE_NUDGE 1; set_cfg ENABLE_REVIVE 1
-      set_cfg ENABLE_LOCATION 0; set_cfg ENABLE_BT_RESET 0 ;;
+      set_cfg ENABLE_PROTECT 0; set_cfg ENABLE_LOCATION 0; set_cfg ENABLE_BT_RESET 0
+      set_cfg ENABLE_NOTIFY_WATCH 0; set_cfg NUDGE_METHOD none ;;
     balanced)
       set_cfg MODE balanced; set_cfg ENABLE_NUDGE 1; set_cfg ENABLE_REVIVE 1
-      set_cfg ENABLE_LOCATION 1; set_cfg ENABLE_BT_RESET 0 ;;
+      set_cfg ENABLE_LOCATION 1; set_cfg ENABLE_BT_RESET 0; set_cfg NUDGE_METHOD activity ;;
     aggressive)
       set_cfg MODE aggressive; set_cfg ENABLE_NUDGE 1; set_cfg ENABLE_REVIVE 1
-      set_cfg ENABLE_LOCATION 1; set_cfg ENABLE_BT_RESET 1 ;;
+      set_cfg ENABLE_LOCATION 1; set_cfg ENABLE_BT_RESET 1; set_cfg NUDGE_METHOD activity ;;
   esac
 }
 
@@ -59,7 +64,15 @@ print_status() {
   else
     timer="disconnected=no"
   fi
-  echo "hwblekeep ${ver:-?} mode=$MODE daemon=${dp:-stopped} notify_watch=${np:-stopped} interval=${INTERVAL}s"
+  fsm=$(cat "$STATE/fsm_state" 2>/dev/null || echo unknown)
+  scr=$(cat "$STATE/screen_on" 2>/dev/null || echo '?')
+  an=$(cat "$STATE/attempt_no" 2>/dev/null || echo 0)
+  bn=$(cat "$STATE/backoff_no" 2>/dev/null || echo 0)
+  next_idle=$(cat "$STATE/next_attempt_up" 2>/dev/null)
+  idle_in="-"
+  if [ -n "$next_idle" ]; then idle_in=$((next_idle - now)); [ "$idle_in" -lt 0 ] && idle_in=0; fi
+  echo "hwblekeep ${ver:-?} mode=$MODE daemon=${dp:-stopped} event_watch=${np:-stopped} interval=${INTERVAL}s"
+  echo "eco: state=$fsm screen_on=$scr idle_hold=${IDLE_HOLD}s next_idle_in=${idle_in}s attempts=${an} backoff=${bn} backoff_schedule='$IDLE_RETRY_SCHEDULE' trim=$ENABLE_TRIM"
   app_state=$(app_probe); installed=0
   [ "$app_state" = installed ] && installed=1
   [ "$app_state" = unknown ] && app_installed_cached && installed=1
@@ -82,7 +95,7 @@ cmd_test() {
 
   [ "$(id -u)" = "0" ] && ok "root uid=0" || no "root required (uid=$(id -u))"
   missing=0
-  for f in module.prop service.sh bin/daemon.sh bin/lib.sh bin/hwblekeep bin/notify-watch.sh bin/notify-trigger.sh bin/stats.sh bin/webui.sh webroot/index.html config.conf; do
+  for f in module.prop service.sh bin/daemon.sh bin/lib.sh bin/hwblekeep bin/event-watch.sh bin/stats.sh bin/webui.sh webroot/index.html config.conf; do
     [ -f "$MODDIR/$f" ] || { missing=1; no "missing $f"; }
   done
   [ "$missing" = 0 ] && ok "module files present ($MODDIR)"
@@ -114,8 +127,18 @@ cmd_test() {
 
   r1=$(retry_delay 1); r2=$(retry_delay 3); r3=$(retry_delay 20)
   [ "$r1" = "60" ] && [ "$r2" = "900" ] && [ "$r3" = "3600" ] \
-    && ok "retry schedule: 1->${r1}s 3->${r2}s 20->${r3}s (last repeats)" \
+    && ok "legacy retry schedule: 1->${r1}s 3->${r2}s 20->${r3}s" \
     || no "retry schedule wrong: $r1 / $r2 / $r3"
+
+  e1=$(eco_retry_delay 1); e2=$(eco_retry_delay 2); e3=$(eco_retry_delay 3); e4=$(eco_retry_delay 4); e9=$(eco_retry_delay 9)
+  [ "$e1" = "900" ] && [ "$e2" = "1800" ] && [ "$e3" = "3600" ] && [ "$e4" = "7200" ] && [ "$e9" = "7200" ] \
+    && ok "eco backoff: 1->${e1}s 2->${e2}s 3->${e3}s 4->${e4}s 9->${e9}s (2h cap)" \
+    || no "eco backoff wrong: $e1/$e2/$e3/$e4/$e9"
+
+  if screen_is_off; then scr_now=off; else scr_now=on; fi
+  case "$scr_now" in off|on) ok "screen detector: $scr_now (dumpsys power)" ;; esac
+  fsm=$(cat "$STATE/fsm_state" 2>/dev/null || echo unknown)
+  info "eco: fsm=${fsm} idle_hold=${IDLE_HOLD}s retries='$IDLE_RETRY_SCHEDULE'"
 
   loc_before=$(get_location_mode)
   restore_location
@@ -138,11 +161,8 @@ cmd_test() {
   fi
 
   if [ -n "$(daemon_pid)" ]; then ok "daemon running pid=$(daemon_pid)"; else info "daemon not running (start: hwblekeep start)"; fi
-  if [ "$ENABLE_NOTIFY_WATCH" = "1" ]; then
-    [ -n "$(notify_pid)" ] && ok "notify watcher running pid=$(notify_pid)" || no "notify watcher not running"
-  else
-    [ -z "$(notify_pid)" ] && ok "notify watcher disabled by config" || no "notify watcher running while disabled"
-  fi
+  if [ -n "$(watch_pid)" ]; then ok "event watcher running pid=$(watch_pid)"; else no "event watcher not running"; fi
+  if [ "$ENABLE_NOTIFY_WATCH" = "0" ]; then ok "legacy notification watcher disabled (ENABLE_NOTIFY_WATCH=0)" || true; else info "legacy ENABLE_NOTIFY_WATCH=$ENABLE_NOTIFY_WATCH (not used by v4)"; fi
 
   probe="selftest-probe-$$"
   log_msg "$probe"
@@ -174,10 +194,10 @@ ensure_state
 case "$cmd" in
   status) print_status ;;
   check)
-    [ "$1" = "--force" ] && eval_once force || eval_once
+    if [ "$1" = "--force" ]; then HW_MANUAL=1 eval_once force; else eval_once; fi
     print_status ;;
   nudge)
-    do_nudge; echo "nudge sent ($NUDGE_METHOD)" ;;
+    HW_MANUAL=1 do_nudge; echo "nudge sent ($NUDGE_METHOD)" ;;
   action)
     echo "Action: read-only status; no reconnect attempt."
     print_status ;;

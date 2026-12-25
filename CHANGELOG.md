@@ -1,5 +1,49 @@
 # Changelog
 
+## v4.0.0 (versionCode 10, 2026-12-24)
+- **Event-driven eco state machine** (`MODE=eco` по умолчанию): состояния
+  `alive/dead_pending/idle_armed/attempting/verifying` + backoff-счётчик. Пока основной процесс
+  `com.huawei.health` жив (`alive`) — никаких nudge/activity/периодических `dumpsys`.
+- **Запрет запуска при включённом экране**: при `screen on` или неизвестном состоянии экрана
+  попытка не выполняется (переход `dead_pending`); простой при активном пользователе не ограничен.
+  Отсчёт 5 минут начинается с момента выключения экрана: `IDLE_HOLD=60` (кап 60 с), одна попытка,
+  проверка PID через `IDLE_VERIFY=15` с (без dumpsys BT). Вторая попытка в пределах 5 мин —
+  только если первая упала с crash и перенесён LSPatch-кэш (`IDLE_GAP=5` с).
+- **Backoff** после неудач: 15 мин → 30 мин → 1 ч → 2 ч (кап, последнее значение повторяется,
+  `IDLE_RETRY_SCHEDULE="900 1800 3600 7200"`); успех сбрасывает backoff. При включённом экране
+  таймер откладывается до выключения; при редком ROM без события экрана — safety-проверка
+  `SCREEN_RECHECK=120` только пока процесс мёртв и экран включён.
+- **Один watcher событий** `bin/event-watch.sh`: `logcat -b events -v brief -s am_proc_died
+  am_kill am_proc_start screen_toggled am_crash` с C-фильтром по тегам, разбор только shell
+  builtins (без awk, spawn на чужие события и dumpsys). Учитывается только основной процесс
+  `,com.huawei.health,` (не `:PhoneService`/`:DaemonService`); события пишутся в marker-файлы
+  состояния, watcher будит `sleep` daemon через builtins. При выходе logcat — пауза 10 с.
+- **Удалён notification-first цикл**: удалены `notify-watch.sh`/`notify-trigger.sh`, убраны
+  периодический `INTERVAL`-цикл с `dumpsys bluetooth_manager`, `wait_connected` (5-с опрос) и
+  wake-lock попыток из фонового daemon. `ENABLE_NOTIFY_WATCH=0`, `ENABLE_LOCATION=0`,
+  `NUDGE_METHOD=none`, `ENABLE_BT_RESET=0`, `INTERVAL=0` по умолчанию.
+- **Память**: `ENABLE_PROTECT=0` по умолчанию (oom_score_adj не меняется, cgroup не
+  размораживается). `ENABLE_PROTECT=1` закрепляет процесс в памяти — использовать только с
+  `MODE=minimal` и `OOM_ADJ=200` (не 0), иначе растёт давление на память. Опциональный
+  `ENABLE_TRIM=0`: при выключенном экране, зарядке и RSS ≥ `TRIM_RSS_KB=180000` кБ раз в
+  `TRIM_INTERVAL=43200` с (12 ч) — один `am send-trim-memory <pid> COMPLETE`, без убийства.
+- **LSPatch-кэш**: один перенос `/data/user/0/<APP>/cache/lspatch` в
+  `/data/local/tmp/hwblekeep-lspatch-backup-*` при crash после запуска (cooldown 6 ч, только при
+  мёртвом процессе, данные приложения не трогаются); серия быстрых повторов исключена (один
+  запуск под eval-lock, проверка PID).
+- **Режимы**: `eco` (по умолчанию), `minimal`, `balanced`, `aggressive`; `mode <m>` перезаписывает
+  конфиг пресетом, неверный режим конфиг не меняет. Миграция `.migrated_v400` переводит
+  нетронутый `balanced`+`ENABLE_NOTIFY_WATCH=1` на eco-дефолты.
+- **Ручной путь сохранён**: `hwblekeep check --force` / `nudge` / WebUI reconnect по явной
+  команде пользователя (WebUI reconnect — без location/BT reset, ожидание 20 с); временная
+  локация осталась только в ручном legacy-пути (`ENABLE_LOCATION=1`).
+- Статус/WebUI показывают `eco_state`, `screen_on`, `next_idle_in`, попытки/backoff, trim;
+  selftest проверяет eco-backoff, screen-детектор и event-watcher.
+- Публикация: GitHub Release v4.0.0 (zip-ассет, SHA256) и обновление файлов репозитория.
+- Live-проверка (экран выключен, `kill -9` основного процесса Health): revive=1, простой
+  77 с (≤5 мин), экран не зажигался, top activity после revive не Health; CPU
+  daemon+watcher 0.28 с за 30 мин, новых попыток за период 0, notify_watch=0.
+
 ## v3.0.2 (versionCode 9, 2026-12-24)
 - Исправлено: fallback-запуск Huawei Health через `monkey` менял системную фиксацию
   автоповорота (`monkey` сам включает `accelerometer_rotation=1`), из-за чего при
