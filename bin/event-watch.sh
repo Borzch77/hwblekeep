@@ -23,8 +23,9 @@ while :; do
         ;;
       *am_proc_died*|*am_kill*|*am_proc_start*|*am_crash*)
         # Exact main process only: ",APP," never matches ":PhoneService"/":DaemonService".
+        # Accept delimiter variants at end-of-bracket across Android versions.
         case "$line" in
-          *",$APP,"*) ;;
+          *",$APP,"*|*",$APP]"*|*" $APP,"*) ;;
           *) continue ;;
         esac
         IFS=. read -r up _ < /proc/uptime 2>/dev/null

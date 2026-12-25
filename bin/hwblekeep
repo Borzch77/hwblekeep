@@ -25,36 +25,47 @@ apply_preset() {
     eco|minimal|balanced|aggressive) ;;
     *) echo "unknown mode: $1 (eco|minimal|balanced|aggressive)"; return 1 ;;
   esac
-  cp "$MODDIR/config.conf" "$STATE/config.conf"
+  # Preserve user settings (APP/WATCH/ACTIVITY/schedules): only mode-related
+  # keys are changed. Keep one backup of the previous config in state.
+  cp -f "$STATE/config.conf" "$STATE/config.conf.bak" 2>/dev/null || true
+  set_cfg MODE "$1"
+  set_cfg ENABLE_NUDGE 1; set_cfg ENABLE_REVIVE 1
+  set_cfg ENABLE_APPOP 0; set_cfg ENABLE_PERMS 0; set_cfg ENABLE_NOTIFY_WATCH 0
   case "$1" in
-    eco)
-      set_cfg MODE eco; set_cfg ENABLE_PROTECT 0; set_cfg ENABLE_APPOP 0; set_cfg ENABLE_PERMS 0
-      set_cfg ENABLE_LOCATION 0; set_cfg ENABLE_BT_RESET 0; set_cfg ENABLE_NOTIFY_WATCH 0
-      set_cfg NUDGE_METHOD none ;;
-    minimal)
-      set_cfg MODE minimal; set_cfg ENABLE_NUDGE 1; set_cfg ENABLE_REVIVE 1
+    eco|minimal)
       set_cfg ENABLE_PROTECT 0; set_cfg ENABLE_LOCATION 0; set_cfg ENABLE_BT_RESET 0
-      set_cfg ENABLE_NOTIFY_WATCH 0; set_cfg NUDGE_METHOD none ;;
+      set_cfg NUDGE_METHOD none ;;
     balanced)
-      set_cfg MODE balanced; set_cfg ENABLE_NUDGE 1; set_cfg ENABLE_REVIVE 1
-      set_cfg ENABLE_LOCATION 1; set_cfg ENABLE_BT_RESET 0; set_cfg NUDGE_METHOD activity ;;
+      set_cfg ENABLE_PROTECT 0; set_cfg ENABLE_LOCATION 1; set_cfg ENABLE_BT_RESET 0
+      set_cfg NUDGE_METHOD activity ;;
     aggressive)
-      set_cfg MODE aggressive; set_cfg ENABLE_NUDGE 1; set_cfg ENABLE_REVIVE 1
-      set_cfg ENABLE_LOCATION 1; set_cfg ENABLE_BT_RESET 1; set_cfg NUDGE_METHOD activity ;;
+      set_cfg ENABLE_PROTECT 0; set_cfg ENABLE_LOCATION 1; set_cfg ENABLE_BT_RESET 1
+      set_cfg NUDGE_METHOD activity ;;
   esac
 }
 
 print_status() {
-  pid=$(app_pid); dp=$(daemon_pid); np=$(notify_pid); conn=$(connection_state)
-  ver=$(sed -n 's/^version=//p' "$MODDIR/module.prop" 2>/dev/null | head -n1)
+  probe=$(app_probe_info)
+  app_state=${probe%%\|*}
+  installed=0
+  [ "$app_state" = installed ] && installed=1
+  [ "$app_state" = unknown ] && app_installed_cached && installed=1
+  APP_PROBE_STATE=$app_state
+  pid=$(app_pid); dp=$(daemon_pid); np=$(notify_pid)
+  ver=""
+  while IFS='=' read -r vk vv; do [ "$vk" = version ] && { ver=$vv; break; }; done 2>/dev/null < "$MODDIR/module.prop"
   adj="-"
-  [ -n "$pid" ] && adj=$(cat "/proc/$pid/oom_score_adj" 2>/dev/null)
-  snap=$(scan_snapshot)
-  started=$(echo "$snap" | awk '{print $1}')
-  st=$(echo "$snap" | awk '{print $2}')
-  now=$(now_up)
-  since=$(cat "$STATE/disc_since_up" 2>/dev/null)
-  next=$(cat "$STATE/next_attempt_up" 2>/dev/null)
+  [ -n "$pid" ] && IFS= read -r adj 2>/dev/null < "/proc/$pid/oom_score_adj"
+  btfile="$STATE/status.bt.$$"
+  dumpsys bluetooth_manager > "$btfile" 2>/dev/null
+  summary=$(bt_summary_file "$btfile" "$installed")
+  rm -f "$btfile"
+  IFS='	' read -r conn started st info bt_state last_ev <<EOF
+$summary
+EOF
+  now=0; IFS=. read -r now _ 2>/dev/null < /proc/uptime || now=$(date +%s)
+  since=""; IFS= read -r since 2>/dev/null < "$STATE/disc_since_up" || since=""
+  next=""; IFS= read -r next 2>/dev/null < "$STATE/next_attempt_up" || next=""
   if [ -n "$since" ]; then
     down=$((now - since))
     [ "$down" -lt 0 ] && down=0
@@ -64,26 +75,29 @@ print_status() {
   else
     timer="disconnected=no"
   fi
-  fsm=$(cat "$STATE/fsm_state" 2>/dev/null || echo unknown)
-  scr=$(cat "$STATE/screen_on" 2>/dev/null || echo '?')
-  an=$(cat "$STATE/attempt_no" 2>/dev/null || echo 0)
-  bn=$(cat "$STATE/backoff_no" 2>/dev/null || echo 0)
-  next_idle=$(cat "$STATE/next_attempt_up" 2>/dev/null)
+  fsm=""; IFS= read -r fsm 2>/dev/null < "$STATE/fsm_state" || fsm=unknown
+  scr=""; IFS= read -r scr 2>/dev/null < "$STATE/screen_on" || scr='?'
+  an=""; IFS= read -r an 2>/dev/null < "$STATE/attempt_no" || an=0
+  bn=""; IFS= read -r bn 2>/dev/null < "$STATE/backoff_no" || bn=0
+  next_idle=""; IFS= read -r next_idle 2>/dev/null < "$STATE/next_attempt_up" || next_idle=""
   idle_in="-"
   if [ -n "$next_idle" ]; then idle_in=$((next_idle - now)); [ "$idle_in" -lt 0 ] && idle_in=0; fi
+  degraded=""; IFS= read -r degraded 2>/dev/null < "$STATE/degraded" || degraded=no
+  clear_stale_app_degraded
+  # clear_stale_app_degraded may have removed a stale app reason.
+  if [ -f "$STATE/degraded" ]; then IFS= read -r degraded2 2>/dev/null < "$STATE/degraded" && degraded=$degraded2; else degraded=no; fi
+  loc_owned=""; IFS= read -r loc_owned 2>/dev/null < "$STATE/loc_owned" || loc_owned=0
+  last_notify=""; IFS= read -r last_notify 2>/dev/null < "$STATE/last_notify_trigger_up" || last_notify=never
+  last_spawn=""; IFS= read -r last_spawn 2>/dev/null < "$STATE/last_notify_spawn_up" || last_spawn=never
   echo "hwblekeep ${ver:-?} mode=$MODE daemon=${dp:-stopped} event_watch=${np:-stopped} interval=${INTERVAL}s"
   echo "eco: state=$fsm screen_on=$scr idle_hold=${IDLE_HOLD}s next_idle_in=${idle_in}s attempts=${an} backoff=${bn} backoff_schedule='$IDLE_RETRY_SCHEDULE' trim=$ENABLE_TRIM"
-  app_state=$(app_probe); installed=0
-  [ "$app_state" = installed ] && installed=1
-  [ "$app_state" = unknown ] && app_installed_cached && installed=1
-  clear_stale_app_degraded
   echo "app=$APP installed=$installed pm_state=$app_state pid=${pid:-dead} adj=$adj"
-  echo "watch=${WATCH_ADDR:-auto} name=${WATCH_NAME:-any} connected=$conn (pid+gatt) event=$(last_event) degraded=$(cat "$STATE/degraded" 2>/dev/null || echo no)"
-  echo "scan_state=$st scans_started=${started:-0} info=$(scan_info)"
-  echo "location_mode=$(get_location_mode) loc_owned=$(cat "$STATE/loc_owned" 2>/dev/null || echo 0)"
+  echo "watch=${WATCH_ADDR:-auto} name=${WATCH_NAME:-any} connected=$conn (gatt) event=$last_ev degraded=${degraded:-no}"
+  echo "scan_state=$st scans_started=${started:-0} info=$info"
+  echo "location_mode=$(get_location_mode) loc_owned=$loc_owned"
   echo "timers: $timer retry_schedule='$RETRY_SCHEDULE' debounce=${NOTIFY_DEBOUNCE}s"
-  echo "flags: notify_watch=$ENABLE_NOTIFY_WATCH protect=$ENABLE_PROTECT appop=$ENABLE_APPOP location=$ENABLE_LOCATION bt_reset=$ENABLE_BT_RESET"
-  echo "last_notify_up=$(cat "$STATE/last_notify_trigger_up" 2>/dev/null || echo never) last_spawn_up=$(cat "$STATE/last_notify_spawn_up" 2>/dev/null || echo never)"
+  echo "flags: notify_watch=$ENABLE_NOTIFY_WATCH protect=$ENABLE_PROTECT appop=$ENABLE_APPOP location=$ENABLE_LOCATION bt_reset=$ENABLE_BT_RESET nudge=$NUDGE_METHOD"
+  echo "last_notify_up=$last_notify last_spawn_up=$last_spawn"
 }
 
 cmd_test() {
@@ -114,7 +128,7 @@ cmd_test() {
     unknown) ok "connection detector safely degraded (unsupported/config)" ;;
     *) no "connection detection returned '$c'" ;;
   esac
-  if [ -z "$pid" ] && [ "$c" != "0" ]; then no "dead process reported connected"; fi
+  info "main pid=${pid:-dead} gatt_connected=$c"
   info "event: $(last_event)"
 
   snap=$(scan_snapshot)

@@ -1,8 +1,46 @@
-# hwblekeep 4.0.0
+# hwblekeep 4.1.0
 
 Root-модуль KernelSU/Magisk для поддержания BLE-соединения Huawei Health с часами.
-Версия 4.0.0 — **экономичный event-driven режим (eco)**: CPU-экономия важнее постоянной
+Версия 4.1.0 — **экономичный event-driven режим (eco)**: CPU-экономия важнее постоянной
 связи, модуль никогда не мешает пользователю и не запускает Health при включённом экране.
+Версия 4.1.0 ускоряет WebUI/CLI, исправляет статистику и делает режимы понятнее.
+
+## Что изменилось в 4.1.0
+
+- **Быстрый статус WebUI/CLI**: один снимок `dumpsys bluetooth_manager` разбирается одним
+  проходом `awk` (GATT-связь, сканер, scan info, Classic BT, последнее событие); версия
+  Health и activity кэшируются в `package.meta` и перечитываются только при смене APK/настройки
+  или через 15 минут; проверка процессов идёт shell builtins без `timeout/cat/tr/grep`.
+- **WebUI без блокирующего экрана**: загрузка/обновление показываются компактной строкой
+  прогресса, старые данные остаются видны; действия (`restart`, `selftest`, `reconnect`,
+  `mode`) идут с таймером и не закрывают интерфейс.
+- **Исправленная статистика**: успешный reconnect/eco-revive переводит счётчик в состояние
+  `connected`, поэтому время связи и доступность учитываются корректно; раздельно считаются
+  `idle revive` и ручные попытки, среднее время revive, причины неудач (`launch`, `crash`,
+  `no_link`, `link_lost`, `other`) и отдельный срез «с текущей версии»; события хранятся
+  до 100 записей.
+- **Понятные режимы**: `eco` — рекомендуемый; `minimal` — eco + разрешение ручного
+  `ENABLE_PROTECT=1` с `OOM_ADJ=200`; `balanced/aggressive` — legacy-профили для ручных
+  действий. Применение режима теперь меняет только ключи режима, сохраняя остальные
+  настройки (APP/WATCH/расписания), и создаёт `config.conf.bak`.
+- **Общий быстрый путь статуса** используется CLI и WebUI; сохранена совместимость с
+  предыдущими tolerant-парсерами и eco-гарантиями (никаких фоновых `dumpsys`, wake-lock,
+  периодического `INTERVAL`, запуска Health при включённом экране).
+
+## Что изменилось в 4.0.1
+
+- **Универсальность**: launcher-компонент определяется при каждой попытке (`cmd package
+  resolve-activity` → `pm resolve-activity` → `cmd package query-activities`, текущий
+  Android-пользователь); `APP=auto`; `app_pid` fallback по `/proc/*/cmdline`; GATT/сканеры
+  терпимы к регистру/отступам/`Connections: N ...`; MAC с `:`/`-`/без разделителей и
+  суффиксы; `screen_is_off` понимает Quiescent/Sleepless/mScreenOn; LSPatch-кэш ищется по
+  `dataDir`; event-watch ловит `,APP,`/`,APP]`/` APP,`.
+- **Статус связи**: активное GATT-соединение пакета считается подключением, даже если
+  основной процесс Health умер, а связь держит служебный процесс (`:PhoneService`).
+- **WebUI**: большие `dumpsys bluetooth_manager`/`package` (>128 КБ) сохраняются в файлы и
+  больше не падают с `Argument list too long`; статус показывает реальные connected,
+  версию Health и Bluetooth; убрана устаревшая заглушка `3.0.2`.
+- Тесты: compat 31/31, revive 14/14, webui 12/12, regressions 13/13, idle 3/3, eco 21/21.
 
 ## Что изменилось в 4.0.0
 
@@ -33,7 +71,8 @@ Root-модуль KernelSU/Magisk для поддержания BLE-соедин
   с `MODE=minimal` и `OOM_ADJ=200` (не 0), иначе растёт давление на память. Опциональный
   `ENABLE_TRIM=0`: при выключенном экране, зарядке и RSS ≥ `TRIM_RSS_KB=180000` кБ раз в
   `TRIM_INTERVAL=43200` с (12 ч) — один `am send-trim-memory <pid> COMPLETE`, без убийства.
-- **LSPatch-кэш**: один перенос `/data/user/0/<APP>/cache/lspatch` в
+- **LSPatch-кэш**: один перенос `<dataDir>/cache/lspatch` (dataDir из PackageManager;
+  fallback `/data/user/<user>/<APP>`, `/data/user/0/<APP>`, `/data/user_de/...`) в
   `/data/local/tmp/hwblekeep-lspatch-backup-*` только при мёртвом процессе (cooldown 6 ч),
   данные приложения не трогаются; серия быстрых повторов исключена (один запуск под lock).
 - **Ручной путь сохранён**: `hwblekeep check --force`, `nudge` (с `HW_MANUAL=1`) и кнопка
@@ -49,15 +88,23 @@ Root-модуль KernelSU/Magisk для поддержания BLE-соедин
 пользовательский конфиг сохраняется.
 
 - `WATCH_ADDR=auto` или пустое значение: принять реальный MAC из активного GATT-блока `APP`.
-  Пустая подстрока сама по себе совпадение не даёт. Удобно для одного устройства.
-- Полный MAC или суффикс: `WATCH_ADDR=11:22:33:44:55:66` либо `WATCH_ADDR=55:66`.
+  Пустая подстрока сама по себе совпадение не даёт. Подходит для любых часов и любых версий
+  приложения — конкретная модель/адрес не зашиты.
+- Полный MAC или суффикс в любом виде: `11:22:33:44:55:66`, `11-22-33-44-55-66` или
+  `112233445566`; суффикс `55:66`. Разделители и регистр нормализуются.
 - Несколько устройств: `WATCH_ADDR="11:22:33:44:55:66,aa:bb:cc:dd:ee:ff"` (пробелы тоже
   допустимы).
 - `WATCH_NAME=""` — необязательный регистронезависимый фильтр имени, если имя присутствует
   в том же блоке `dumpsys`. Для нескольких устройств надёжнее явный список MAC.
-- `APP` задаёт пакет. `ACTIVITY=auto` разрешает launcher-компонент (обычно `.MainActivity`)
-  и запускает его явно; при ошибке используются implicit launcher Intent и `monkey`
-  (с сохранением/восстановлением автоповорота). Жёсткая привязка к `.MainActivity` не нужна.
+- `APP` задаёт пакет; `APP=auto` выбирает установленный `com.huawei.health` или
+  `com.hihonor.health`. `ACTIVITY=auto` разрешает launcher-компонент при **каждой** попытке
+  (через `cmd package resolve-activity`, `pm resolve-activity`, `cmd package query-activities`;
+  текущий Android-пользователь, не жёсткий `--user 0`), затем implicit launcher Intent и
+  `monkey` (с сохранением/восстановлением автоповорота). Версия приложения и имя activity
+  могут меняться без правки конфига.
+- Детектор GATT устойчив к регистру/отступам заголовков и формулировке `Connections: N ...`;
+  `screen_is_off` понимает `Awake/Asleep/Dozing/Dreaming/Quiescent/Sleepless` и legacy
+  `mScreenOn=true/false`; `app_pid` имеет fallback по `/proc/*/cmdline`.
 
 Если пакет отсутствует, фильтр невалиден или формат GATT не распознан, статус показывает
 `connected=unknown`/`degraded=...`: nudge, временная локация и BT reset не выполняются.
@@ -68,7 +115,8 @@ Root-модуль KernelSU/Magisk для поддержания BLE-соедин
 
 | Конфигурация | Статус |
 |---|---|
-| Infinix X6710, Android 14, KSU Next, Health 15.1.4.340, suffix `ba:56` | Live: v3.0.2 negative-path OK; reconnect ранее проверен на v1.2.0/v2.0.0; v4.0.0 — sandbox-тесты OK, live-замер по согласованию |
+| Infinix X6710, Android 14, KSU Next, Health 15.1.4.340 → 17.0.11.310, suffix `ba:56` | Live v4.0.0–v4.1.0: revive ~77 с, экран не зажигался, 28 тиков/30 мин; WebUI/CLI ускорены в v4.1.0; sandbox-тесты OK |
+| Обновление Health (любая версия) | Launcher/activity, dataDir LSPatch и GATT/экран определяются динамически; после обновления перезапуск модуля не обязателен для следующей попытки |
 | Другой полный MAC, список, auto, пустой MAC, name mismatch | Fixture-регрессии: OK; live при `connected=0` ложных срабатываний нет |
 | Другой/отсутствующий пакет, отсутствующий GATT/Scanner, высокий Active Time | Fixture-регрессии: OK; missing APP проверен live |
 | Auto при реально подключённых новых часах | **Нужна проверка при следующем подключении** |
@@ -77,21 +125,25 @@ Root-модуль KernelSU/Magisk для поддержания BLE-соедин
 
 ## Режимы
 
-Команда `hwblekeep mode <m>` перезаписывает конфиг пресетом и перезапускает daemon;
-неверный режим конфиг не меняет.
+Команда `hwblekeep mode <m>` меняет только ключи режима, сохраняет остальные настройки
+(APP/WATCH/ACTIVITY/расписания), создаёт резервную копию `config.conf.bak` и перезапускает
+daemon; неверный режим конфиг не меняет. Фон в любом режиме запускает Health только при
+выключенном экране.
 
-- `eco` (по умолчанию) — event-driven, запуск только в простое, без локации/BT reset/
-  приоритетов и без закрепления памяти.
-- `minimal` — как eco; допустим для `ENABLE_PROTECT=1` с `OOM_ADJ=200`.
-- `balanced` — legacy-профиль с ручным nudge/location (`ENABLE_LOCATION=1`,
-  `NUDGE_METHOD=activity`), но фоновый запуск по-прежнему только при выключенном экране.
-- `aggressive` — balanced + BT reset после 20 мин без связи, cooldown 30 мин; не выполняется
-  при отсутствующем приложении или неподдерживаемом детекторе.
+- `eco` (по умолчанию, рекомендуется) — event-driven, запуск только в простое, без локации,
+  BT reset, приоритетов и закрепления памяти.
+- `minimal` — то же eco; разрешённый профиль для ручного `ENABLE_PROTECT=1` с `OOM_ADJ=200`
+  (сам пресет защиту не включает).
+- `balanced` — legacy-профиль для ручного/legacy-пути: `ENABLE_LOCATION=1`,
+  `NUDGE_METHOD=activity`; фоновый idle-запуск не меняется и локацию не включает.
+- `aggressive` — balanced + `ENABLE_BT_RESET=1` (BT reset после 20 мин без связи, cooldown
+  30 мин) для ручного/legacy-пути; кнопка WebUI reconnect всегда выполняет безопасную
+  попытку без локации и BT reset.
 
 ## Установка
 
 ```sh
-su -c 'ksud module install /storage/emulated/0/Documents/hwblekeep/v4.0.0/hwblekeep-v4.0.0.zip'
+su -c 'ksud module install /storage/emulated/0/Documents/hwblekeep/v4.1.0/hwblekeep-v4.1.0.zip'
 su -c 'sh /data/adb/modules/hwblekeep/bin/hwblekeep restart'
 ```
 
@@ -109,16 +161,20 @@ su -c 'sh /data/adb/modules/hwblekeep/bin/hwblekeep restart'
 
 Dashboard показывает connection/unknown, daemon/watcher PID+alive, eco-состояние
 (`eco_state`), `screen_on`, ближайший idle-таймер (`next_idle_in`), попытки/backoff, trim,
-scan/Active Time, masked MAC, Health version/activity, mode/config, Bluetooth/location,
-последние события и статистику reconnect/nudge/attempt/success/fail. Записи выполняются
-атомарно только на переходах/попытках, хранятся 20 событий, не на каждый refresh.
+scan/Active Time, masked MAC, Health version/activity, режим и активные флаги (location,
+BT reset, protect, nudge), Bluetooth, последние события и статистику: idle revive
+(успех/попытки, среднее время), ручные попытки, общие счётчики, причины неудач, отдельный
+срез с текущей версии, доступность/время связи за загрузку. Записи статистики выполняются
+атомарно только на переходах/попытках; хранятся последние 100 событий, не на каждый refresh.
 
 Кнопки: start/stop/restart, selftest, безопасный reconnect (до 20 с, location/BT reset
-выключены), mode и подтверждаемый сброс статистики. Backend имеет строгий whitelist и
-timeouts. В обычном браузере live-данные/управление недоступны без KSU root bridge; это
-отображается отдельным notice. Полные логи и секреты интерфейс не показывает. UI использует
-системную светлую/тёмную тему, показывает loading/error/stale и обновляется каждые 60 с при
-связи (15 с без связи).
+выключены), mode и подтверждаемый сброс статистики. Режимы в UI: рекомендуемый Eco и
+дополнительные legacy-профили; применение меняет только параметры режима и сохраняет
+остальные настройки. Backend имеет строгий whitelist и timeouts. В обычном браузере
+live-данные/управление недоступны без KSU root bridge; это отображается отдельным notice.
+Полные логи и секреты интерфейс не показывает. UI использует системную светлую/тёмную тему,
+показывает компактный inline-прогресс/error/stale, не перекрывает экран при обновлении и
+обновляется каждые 60 с при связи (15 с без связи), с паузой в фоне.
 
 ## Управление и проверки
 
@@ -154,5 +210,5 @@ su -c 'S=/data/data/com.termux/files/home/hwblekeep/src; M=/data/adb/modules/hwb
 - Другие прошивки могут иначе оформлять `dumpsys bluetooth_manager`; неизвестный формат
   приводит к безопасной паузе, а не к kill/reset.
 - Отсутствие reconnect, когда часы выключены или далеко, не является ошибкой keepalive.
-- Sandbox-тесты v4.0.0: `tests/test_regressions.sh`, `test_compat.sh`, `test_revive.sh`,
+- Sandbox-тесты v4.0.1: `tests/test_regressions.sh`, `test_compat.sh`, `test_revive.sh`,
   `test_webui.sh`, `test_idle.sh`, `test_eco.sh`; `test_location_path.sh` — ручной legacy.

@@ -46,6 +46,7 @@ consume_events() {
 
 confirm_alive() {
   revived=${1:-0}
+  revive_secs=${2:-0}
   pid=$(app_pid)
   [ -n "$pid" ] || return 1
   now=$(now_up)
@@ -60,8 +61,8 @@ confirm_alive() {
   st_set alive
   if [ "$revived" = 1 ]; then
     stats_event nudge "revive"
-    stats_event success "eco idle revive ${down}s"
-    log_msg "revived pid=$pid idle_down=${down}s (success, backoff reset)"
+    stats_event success "eco idle revive ${down}s verify=${revive_secs}s"
+    log_msg "revived pid=$pid idle_down=${down}s verify=${revive_secs}s (success, backoff reset)"
   else
     log_msg "alive pid=$pid (process running, backoff reset)"
   fi
@@ -162,6 +163,7 @@ eco_attempt() {
   log_msg "attempt #${n} start pid=dead idle=${down}s screen=off"
   consume_events
   launched=0
+  t_launch=$(now_up)
   if eco_launch_once; then launched=1; via=$ECO_VIA; else via=failed; fi
   # Always return to launcher right after the launch command.
   [ "$launched" = 1 ] && eco_home
@@ -178,7 +180,7 @@ eco_attempt() {
   pid=$(app_pid)
   if [ -n "$pid" ]; then
     rm -f "$STATE/attempt_pid" "$STATE/attempt_boot"
-    confirm_alive 1
+    confirm_alive 1 "$(( $(now_up) - t_launch ))"
     release_lock
     return 0
   fi

@@ -19,70 +19,162 @@ mask_text() {
 
 field() { printf '"%s":' "$1"; json_str "$2"; }
 number() { printf '"%s":%s' "$1" "${2:-0}"; }
-last_kind() { awk -F'|' -v k="$1" '$3==k{print;exit}' "$STATS_EVENTS" 2>/dev/null; }
+
+# Print seconds as a one-decimal fixed string without spawning awk/printf.
+tenths_str() {
+  t=${1:-0}
+  case "$t" in ''|*[!0-9]*) t=0 ;; esac
+  if [ "$t" -ge 1000 ]; then echo "100.0"
+  else echo "$((t / 10)).$((t % 10))"; fi
+}
+
+web_read_module_meta() {
+  module_version=""; module_version_code=""
+  while IFS='=' read -r mk mv; do
+    case "$mk" in
+      version) [ -n "$module_version" ] || module_version=$mv ;;
+      versionCode) [ -n "$module_version_code" ] || module_version_code=$mv ;;
+    esac
+  done 2>/dev/null < "$MODDIR/module.prop"
+}
 
 web_status() {
   ensure_state
-  # One read-only snapshot per backend call; all parsers below reuse it.
-  APP_PROBE_STATE=$(app_probe)
-  BT_SNAPSHOT=$(dumpsys bluetooth_manager 2>/dev/null); BT_SNAPSHOT_SET=1
-  PKG_SNAPSHOT=$(dumpsys package "$APP" 2>/dev/null); PKG_SNAPSHOT_SET=1
-  clear_stale_app_degraded
-  conn=$(connection_state)
-  . "$STATS_FILE"
-  now=$(now_up)
-  connected_sec=$stats_boot_connected_sec
-  if [ "$conn" = 1 ] && [ "$stats_conn_started" -gt 0 ]; then connected_sec=$((connected_sec + now - stats_conn_started)); fi
-  elapsed=$((now - stats_boot_start_up)); [ "$elapsed" -gt 0 ] || elapsed=1
-  availability=$(awk -v c="$connected_sec" -v e="$elapsed" 'BEGIN{printf "%.1f", (c<0?0:(c>e?100:c*100/e))}')
-  dp=$(daemon_pid); np=$(notify_pid)
-  snap=$(scan_snapshot); set -- $snap; scans=${1:-0}; scan_state=${2:-unsupported}
-  scan_info=$(scan_info)
-  app_state=$APP_PROBE_STATE; installed=0
+  # One PackageManager query, one BT dump, one combined awk pass. Package
+  # metadata (versionName/activity) is cached and re-read only when the APK
+  # changes or the TTL expires.
+  probe=$(app_probe_info)
+  app_state=${probe%%\|*}
+  apk_path=${probe#*\|}; [ "$apk_path" = "$probe" ] && apk_path=""
+  APP_PROBE_PATH=$apk_path
+  APP_PROBE_STATE=$app_state
+  installed=0
   [ "$app_state" = installed ] && installed=1
   [ "$app_state" = unknown ] && app_installed_cached && installed=1
-  version_name=$(package_dump | awk -F= '/versionName=/{print $2;exit}')
-  if [ "$ACTIVITY" = auto ] || [ -z "$ACTIVITY" ]; then
-    activity_state=launcher
-  elif package_dump | grep -F "$ACTIVITY" >/dev/null 2>&1; then
-    activity_state=available
-  else
-    activity_state=unknown
+  stamp=$(date '+%s|%Y-%m-%d %H:%M:%S')
+  now_epoch=${stamp%%\|*}; updated_at=${stamp#*\|}
+  package_meta_load "$probe" "$now_epoch"
+  version_name=$PKG_META_VERSION
+  activity_state=$PKG_META_ACTIVITY
+
+  btfile=$(mktemp "${TMPDIR:-/data/local/tmp}/hwblekeep-webui.XXXXXX" 2>/dev/null)
+  if [ -z "$btfile" ]; then btfile="$STATE/webui.bt.$$"; fi
+  trap 'rm -f "$btfile"' EXIT INT TERM
+  dumpsys bluetooth_manager > "$btfile" 2>/dev/null
+  summary=$(bt_summary_file "$btfile" "$installed")
+  rm -f "$btfile"
+  trap - EXIT INT TERM
+  IFS='	' read -r conn scans scan_state scan_info bt_state last_event_dump <<EOF
+$summary
+EOF
+
+  clear_stale_app_degraded
+  . "$STATS_FILE"
+  now=$(now_up)
+  connected_sec=${stats_boot_connected_sec:-0}
+  if [ "$conn" = 1 ] && [ "${stats_conn_started:-0}" -gt 0 ]; then
+    connected_sec=$((connected_sec + now - stats_conn_started))
   fi
-  bt_state=$(bluetooth_dump | awk -F': ' '/ConnectionState:/{print $2;exit}')
-  degraded=$(cat "$STATE/degraded" 2>/dev/null)
-  version=$(sed -n 's/^version=//p' "$MODDIR/module.prop" | head -n1)
-  version_code=$(sed -n 's/^versionCode=//p' "$MODDIR/module.prop" | head -n1)
+  elapsed=$((now - ${stats_boot_start_up:-0})); [ "$elapsed" -gt 0 ] || elapsed=1
+  avail_t=$((connected_sec * 1000 / elapsed))
+  [ "$avail_t" -ge 0 ] || avail_t=0
+  [ "$avail_t" -le 1000 ] || avail_t=1000
+  availability=$(tenths_str "$avail_t")
+  if [ "${stats_idle_success:-0}" -gt 0 ]; then
+    idle_avg=$(tenths_str "$(( ${stats_idle_verify_sec_total:-0} * 10 / stats_idle_success ))")
+  else idle_avg=0; fi
+  if [ "${stats_ver_idle_success:-0}" -gt 0 ]; then
+    ver_idle_avg=$(tenths_str "$(( ${stats_ver_idle_verify_sec_total:-0} * 10 / stats_ver_idle_success ))")
+  else ver_idle_avg=0; fi
+  stats_incomplete=$(( ${stats_attempts:-0} - ${stats_success:-0} - ${stats_fail:-0} ))
+  [ "$stats_incomplete" -ge 0 ] || stats_incomplete=0
+
+  dp=$(daemon_pid); np=$(notify_pid)
+  IFS= read -r fsm_state 2>/dev/null < "$STATE/fsm_state" || fsm_state=unknown
+  IFS= read -r scr_val 2>/dev/null < "$STATE/screen_on" || scr_val=1
+  if [ "$scr_val" = 0 ]; then screen_on=0; else screen_on=1; fi
+  IFS= read -r degraded_val 2>/dev/null < "$STATE/degraded" || degraded_val=no
+  IFS= read -r loc_owned_val 2>/dev/null < "$STATE/loc_owned" || loc_owned_val=0
+  [ "$loc_owned_val" = 1 ] || loc_owned_val=0
+  IFS= read -r next_up 2>/dev/null < "$STATE/next_attempt_up" || next_up=""
+  next_idle_in="-"
+  case "$next_up" in
+    ''|*[!0-9]*) ;;
+    *) next_idle_in=$((next_up - now)); [ "$next_idle_in" -ge 0 ] || next_idle_in=0 ;;
+  esac
+  IFS= read -r attempt_no_val 2>/dev/null < "$STATE/attempt_no" || attempt_no_val=0
+  IFS= read -r backoff_no_val 2>/dev/null < "$STATE/backoff_no" || backoff_no_val=0
+  case "$attempt_no_val" in ''|*[!0-9]*) attempt_no_val=0 ;; esac
+  case "$backoff_no_val" in ''|*[!0-9]*) backoff_no_val=0 ;; esac
+
+  web_read_module_meta
+  last_success=""; last_nudge=""; last_bt_reset=""; last_failure=""
+  if [ -r "$STATS_EVENTS" ]; then
+    while IFS='|' read -r ed et ek erest; do
+      [ -n "$ek" ] || continue
+      case "$ek" in
+        success) [ -n "$last_success" ] || last_success="$ed|$et|$ek|$erest" ;;
+        nudge) [ -n "$last_nudge" ] || last_nudge="$ed|$et|$ek|$erest" ;;
+        bt_reset) [ -n "$last_bt_reset" ] || last_bt_reset="$ed|$et|$ek|$erest" ;;
+        failure) [ -n "$last_failure" ] || last_failure="$ed|$et|$ek|$erest" ;;
+      esac
+    done < "$STATS_EVENTS"
+  fi
+  [ -n "$scan_info" ] || scan_info="-"
+  last_event=${last_event_dump:-$last_event}
+  [ -n "$last_event" ] || last_event=""
+  watch_name=${WATCH_NAME:-}
+  nudge_method=${NUDGE_METHOD:-none}
+
   printf '{'
-  field module_version "$version"; printf ','; number module_version_code "$version_code"; printf ','
+  field module_version "$module_version"; printf ','; number module_version_code "${module_version_code:-0}"; printf ','
   field connected "$conn"; printf ','; number daemon_alive "$([ -n "$dp" ] && echo 1 || echo 0)"; printf ','
   number daemon_pid "${dp:-0}"; printf ','; number watcher_alive "$([ -n "$np" ] && echo 1 || echo 0)"; printf ','
   number watcher_pid "${np:-0}"; printf ','; field scan_state "$scan_state"; printf ','
-  number scan_count "$scans"; printf ','; field scan_info "$scan_info"; printf ','
-  field watch_filter "${WATCH_ADDR:-auto}"; printf ','; field watch_name "$WATCH_NAME"; printf ','
+  number scan_count "${scans:-0}"; printf ','; field scan_info "$scan_info"; printf ','
+  field watch_filter "${WATCH_ADDR:-auto}"; printf ','; field watch_name "$watch_name"; printf ','
   field app "$APP"; printf ','; number app_installed "$installed"; printf ','; field app_pm_state "$app_state"; printf ','; field app_version "${version_name:-unknown}"; printf ','
   field activity "$ACTIVITY"; printf ','; field activity_state "$activity_state"; printf ','
   field mode "$MODE"; printf ','; number interval "$INTERVAL"; printf ','; field retry_schedule "$RETRY_SCHEDULE"; printf ','
-  field eco_state "$(cat "$STATE/fsm_state" 2>/dev/null || echo unknown)"; printf ','
-  number screen_on "$([ "$(cat "$STATE/screen_on" 2>/dev/null)" = 0 ] && echo 0 || echo 1)"; printf ','
-  number idle_hold "$IDLE_HOLD"; printf ','; field idle_retry_schedule "$IDLE_RETRY_SCHEDULE"; printf ','
+  field eco_state "$fsm_state"; printf ','
+  number screen_on "$screen_on"; printf ','; number idle_hold "$IDLE_HOLD"; printf ','; field idle_retry_schedule "$IDLE_RETRY_SCHEDULE"; printf ','
+  field next_idle_in "$next_idle_in"; printf ','; number attempt_no "$attempt_no_val"; printf ','; number backoff_no "$backoff_no_val"; printf ','
   number location_enabled "$ENABLE_LOCATION"; printf ','; number bt_reset_enabled "$ENABLE_BT_RESET"; printf ','
-  field location_mode "$(get_location_mode)"; printf ','; number location_owned "$([ "$(cat "$STATE/loc_owned" 2>/dev/null)" = 1 ] && echo 1 || echo 0)"; printf ','
-  field bluetooth_state "${bt_state:-unknown}"; printf ','; field degraded "${degraded:-no}"; printf ','
-  field last_reconnect "$(last_kind success)"; printf ','; field last_nudge "$(last_kind nudge)"; printf ','
-  field last_bt_reset "$(last_kind bt_reset)"; printf ','; field stats_since "$stats_since"; printf ','
-  number stats_disconnects "$stats_disconnects"; printf ','; number stats_attempts "$stats_attempts"; printf ','
-  number stats_success "$stats_success"; printf ','; number stats_fail "$stats_fail"; printf ','
-  number stats_nudges "$stats_nudges"; printf ','; number stats_bt_resets "$stats_bt_resets"; printf ','
+  number protect_enabled "$ENABLE_PROTECT"; printf ','; number appop_enabled "$ENABLE_APPOP"; printf ','; number perms_enabled "$ENABLE_PERMS"; printf ','
+  field nudge_method "$nudge_method"; printf ','
+  field location_mode "$(get_location_mode)"; printf ','; number location_owned "$loc_owned_val"; printf ','
+  field bluetooth_state "${bt_state:-unknown}"; printf ','; field degraded "${degraded_val:-no}"; printf ','
+  field last_event "$last_event"; printf ','
+  field last_reconnect "$last_success"; printf ','; field last_nudge "$last_nudge"; printf ','
+  field last_bt_reset "$last_bt_reset"; printf ','; field last_failure "$last_failure"; printf ','
+  field stats_since "$stats_since"; printf ','
+  number stats_disconnects "${stats_disconnects:-0}"; printf ','; number stats_attempts "${stats_attempts:-0}"; printf ','
+  number stats_success "${stats_success:-0}"; printf ','; number stats_fail "${stats_fail:-0}"; printf ','
+  number stats_nudges "${stats_nudges:-0}"; printf ','; number stats_bt_resets "${stats_bt_resets:-0}"; printf ','
+  number stats_incomplete "$stats_incomplete"; printf ','
+  number stats_idle_attempts "${stats_idle_attempts:-0}"; printf ','; number stats_idle_success "${stats_idle_success:-0}"; printf ','
+  number stats_idle_fail "${stats_idle_fail:-0}"; printf ','; field idle_avg_sec "$idle_avg"; printf ','
+  number stats_manual_attempts "${stats_manual_attempts:-0}"; printf ','; number stats_manual_success "${stats_manual_success:-0}"; printf ','
+  number stats_manual_fail "${stats_manual_fail:-0}"; printf ','
+  number stats_fail_launch "${stats_fail_launch:-0}"; printf ','; number stats_fail_crash "${stats_fail_crash:-0}"; printf ','
+  number stats_fail_no_link "${stats_fail_no_link:-0}"; printf ','; number stats_fail_link_lost "${stats_fail_link_lost:-0}"; printf ','
+  number stats_fail_other "${stats_fail_other:-0}"; printf ','
+  field stats_ver "${stats_ver:-}"; printf ','; field stats_ver_since "${stats_ver_since:-}"; printf ','
+  number stats_ver_idle_attempts "${stats_ver_idle_attempts:-0}"; printf ','; number stats_ver_idle_success "${stats_ver_idle_success:-0}"; printf ','
+  number stats_ver_idle_fail "${stats_ver_idle_fail:-0}"; printf ','; field ver_idle_avg_sec "$ver_idle_avg"; printf ','
+  number stats_ver_manual_attempts "${stats_ver_manual_attempts:-0}"; printf ','; number stats_ver_manual_success "${stats_ver_manual_success:-0}"; printf ','
+  number stats_ver_manual_fail "${stats_ver_manual_fail:-0}"; printf ','; number stats_ver_fail "${stats_ver_fail:-0}"; printf ','
   field availability_boot "$availability"; printf ','; number connected_seconds_boot "$connected_sec"; printf ','
-  number uptime "$now"; printf ','; field updated_at "$(date '+%Y-%m-%d %H:%M:%S')"; printf ','
+  number uptime "$now"; printf ','; field updated_at "$updated_at"; printf ','
   printf '"events":['
   first=1
-  while IFS= read -r event; do
-    [ -n "$event" ] || continue
-    [ "$first" = 1 ] || printf ','; first=0
-    json_str "$event"
-  done < "$STATS_EVENTS"
+  if [ -r "$STATS_EVENTS" ]; then
+    while IFS= read -r event; do
+      [ -n "$event" ] || continue
+      [ "$first" = 1 ] || printf ','; first=0
+      json_str "$event"
+    done < "$STATS_EVENTS"
+  fi
   printf ']}'
   echo
 }

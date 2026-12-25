@@ -1,5 +1,53 @@
 # Changelog
 
+## v4.1.0 (versionCode 12, 2026-12-25)
+- **Скорость WebUI/CLI**: статус использует один снимок `dumpsys bluetooth_manager` и один
+  awk-проход (`bt_summary_file`) для GATT-связи, сканера, scan info, Classic BT и последнего
+  события; метаданные пакета (версия Health, activity) кэшируются в `package.meta` до 15 мин
+  и перечитываются при смене APK/настройки; `daemon_pid`/`watch_pid`/проверка cmdline
+  переведены на shell builtins без `timeout/cat/tr/grep`; CLI `status` больше не запускает
+  `dumpsys` по несколько раз.
+- **WebUI без блокирующего overlay**: обычное обновление и действия показывают компактную
+  inline-строку прогресса с таймером; старые данные остаются видимыми, экран не перекрывается.
+- **Статистика**: успешный reconnect/eco-revive теперь переводит учёт в `connected`
+  (исправлен недосчёт времени связи/доступности); раздельно считаются idle revive и ручные
+  попытки, среднее время revive, причины неудач (launch/crash/no_link/link_lost/other),
+  незавершённые попытки; добавлен отдельный срез «с текущей версии»; кольцо событий увеличено
+  до 100 записей.
+- **Режимы**: UI показывает рекомендуемый `eco` и дополнительные legacy-профили; применение
+  режима меняет только ключи режима, сохраняя APP/WATCH/ACTIVITY/расписания, и копирует
+  прежний конфиг в `config.conf.bak`; WebUI поддерживает применение `eco`.
+- **Тесты**: добавлены проверки кэша пакетных метаданных, combined BT parser, учёта
+  connected/idle/manual/reasons/version-baseline, ротации 100 событий и сохранения настроек
+  при смене режима. WebUI-тест 15/15, compat 31/31, regressions 14/14, revive 14/14, idle 3/3, eco 21/21; live `hwblekeep test` 15/15.
+- **Live**: установлено поверх без перезагрузки, запущено.
+- **GitHub**: опубликовано — https://github.com/Borzch77/hwblekeep/releases/tag/v4.1.0
+  (zip-ассет sha256 `1a0430af14df0f531624a4f2dcb42c260a24f3fd72271f80fef500aa9f076895`, main = v4.1.0/12).
+
+## v4.0.1 (versionCode 11, 2026-12-25)
+- **Универсальность (любые версии Health/часов, Android/ROM)**:
+  - launcher-компонент разрешается при каждой попытке (`cmd package resolve-activity` →
+    `pm resolve-activity` → `cmd package query-activities`, текущий Android-пользователь
+    вместо жёсткого `--user 0`; ошибки `am` обрабатываются строже);
+  - `APP=auto` поддержан (установленный `com.huawei.health` / `com.hihonor.health`);
+  - `app_pid` имеет fallback по `/proc/*/cmdline`;
+  - детектор GATT/сканеров терпим к регистру/отступам заголовков, формулировке
+    `Connections: N ...`; `WATCH_ADDR` принимает MAC с `:`/`-`/без разделителей и суффиксы;
+  - `screen_is_off` понимает `Awake/Asleep/Dozing/Dreaming/Quiescent/Sleepless` и
+    `mScreenOn=true/false`;
+  - LSPatch-кэш ищется по `dataDir` из PackageManager и путям текущего/основного пользователя;
+  - `event-watch.sh` ловит основной процесс при разных разделителях события.
+- **Статус связи**: активное GATT-соединение пакета считается подключением, даже если
+  основной процесс Health убит Android (LOW_MEMORY), а BLE-связь держит служебный процесс
+  (`:PhoneService`). Раньше `connection_state` возвращал 0 при мёртвом main pid.
+- **WebUI исправлен**: снимки `dumpsys bluetooth_manager`/`package` сохраняются в файлы и
+  читаются из них (на Android вывод >128 КБ падал в `/system/bin/printf: Argument list too
+  long`, из-за чего UI показывал `connected=unknown`, `scan_state=unsupported`,
+  `app_version=unknown`, `bluetooth_state=unknown`); убрана устаревшая заглушка `3.0.2`.
+- Тесты: compat 31/31, revive 14/14, webui 12/12, regressions 13/13, idle 3/3, eco 21/21.
+- Live: синхронизировано на устройство; WebUI отдаёт `connected=1`, Health `17.0.11.310`,
+  `scan_state=active`, `bluetooth_state=STATE_CONNECTED` без ошибок.
+
 ## v4.0.0 (versionCode 10, 2026-12-24)
 - **Event-driven eco state machine** (`MODE=eco` по умолчанию): состояния
   `alive/dead_pending/idle_armed/attempting/verifying` + backoff-счётчик. Пока основной процесс

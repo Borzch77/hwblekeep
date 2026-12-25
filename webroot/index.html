@@ -6,7 +6,7 @@
 <meta http-equiv="Expires" content="0">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'none'; img-src 'self' data:">
-<title>HwBleKeep 3.0.2</title>
+<title>HwBleKeep</title>
 <style>
 :root{color-scheme:light dark;--bg:#f3f5f9;--card:#fff;--text:#15202b;--muted:#657083;--line:#dfe4ec;--ok:#087a4b;--bad:#c4323c;--warn:#965700;--accent:#2864dc;--accent-ink:#fff;--chip:#edf2ff;--shadow:#0000000d}
 @media(prefers-color-scheme:dark){:root{--bg:#0c1016;--card:#161c25;--text:#edf2f7;--muted:#a2adba;--line:#2e3847;--ok:#48d597;--bad:#ff7b86;--warn:#ffc35c;--accent:#83a9ff;--accent-ink:#0b1730;--chip:#202b40;--shadow:#00000055}}
@@ -66,32 +66,33 @@ details.events{margin:0}details.events summary{cursor:pointer;font-weight:700;di
 .spinner{width:20px;height:20px;border:2.5px solid var(--line);border-top-color:var(--accent);border-radius:50%;animation:spin .8s linear infinite;flex:none}
 .spinner.large{width:38px;height:38px;border-width:4px}
 @keyframes spin{to{transform:rotate(360deg)}}
-.busy-overlay{position:fixed;inset:0;z-index:50;display:flex;align-items:center;justify-content:center;padding:24px;background:rgba(20,25,35,.28);backdrop-filter:blur(3px)}
-.busy-box{width:min(340px,100%);background:var(--card);border:1px solid var(--line);border-radius:18px;padding:22px;text-align:center;box-shadow:0 14px 40px #0003}
-.busy-box .spinner{margin:0 auto 13px}.busy-box strong{display:block;font-size:17px}.busy-box span{display:block;color:var(--muted);font-size:13px;margin-top:5px}
+.progress{display:flex;gap:11px;align-items:center;padding:11px 13px;margin:10px 0;border-radius:12px;background:var(--chip);font-size:13px}
+.progress .spinner{width:18px;height:18px;border-width:2px}
+.progress-text{min-width:0}.progress-text strong{display:block;font-size:14px}.progress-text span{display:block;color:var(--muted);overflow-wrap:anywhere}
 @media(min-width:650px){.stats{grid-template-columns:repeat(6,1fr)}h1{font-size:27px}}
 @media(max-width:420px){main{padding:10px 10px 28px}.stats{grid-template-columns:repeat(2,1fr)}.mode-row{grid-template-columns:1fr}.mode-row button{text-align:center}}
 @media(prefers-reduced-motion:reduce){.spinner{animation-duration:2.4s}.hero,.card,button{transition:none}}
 </style>
 </head>
 <body>
-<div id="busy" class="busy-overlay" role="status" aria-live="polite" aria-busy="true">
-  <div class="busy-box"><div class="spinner large"></div><strong id="busyTitle">Загрузка данных модуля…</strong><span id="busyDetail">Получаем состояние HwBleKeep</span></div>
-</div>
 <main id="shell" aria-busy="true">
   <div class="top row between">
-    <div><h1>HwBleKeep</h1><small id="version" data-ui-version="3.0.2">модуль 3.0.2…</small></div>
+    <div><h1>HwBleKeep</h1><small id="version">модуль…</small></div>
     <div class="row"><span id="fresh" class="badge warn">Загрузка…</span><button id="refresh" class="icon" aria-label="Обновить состояние">↻</button></div>
   </div>
   <div id="bridge" class="notice hidden"></div>
   <div id="error" class="notice error hidden"></div>
+  <div id="progress" class="progress" role="status" aria-live="polite" aria-busy="true">
+    <div class="spinner" aria-hidden="true"></div>
+    <div class="progress-text"><strong id="busyTitle">Загрузка данных модуля…</strong><span id="busyDetail">Получаем состояние HwBleKeep</span></div>
+  </div>
 
   <section class="hero" id="hero">
     <div class="hero-main">
       <div><div class="eyebrow">СВЯЗЬ С ЧАСАМИ</div><div id="connection" class="badge big"></div></div>
       <div class="muted" id="updated">ещё не обновлялось</div>
     </div>
-    <p id="connectionHint" class="hero-hint">Состояние определяется по живому процессу Huawei Health и активному BLE GATT-соединению.</p>
+    <p id="connectionHint" class="hero-hint">Состояние определяется по активному BLE GATT-соединению Huawei Health с часами.</p>
   </section>
 
   <div class="grid">
@@ -101,6 +102,8 @@ details.events{margin:0}details.events summary{cursor:pointer;font-weight:700;di
         <dt>Daemon</dt><dd id="daemon">—</dd>
         <dt>Watcher</dt><dd id="watcher">—</dd>
         <dt>Uptime</dt><dd id="uptime">—</dd>
+        <dt>Eco-состояние</dt><dd id="ecostate">—</dd>
+        <dt>След. idle-попытка</dt><dd id="nextidle">—</dd>
         <dt>Деградация</dt><dd id="degraded">—</dd>
       </dl>
     </section>
@@ -144,26 +147,32 @@ details.events{margin:0}details.events summary{cursor:pointer;font-weight:700;di
         <dt>Повторы, с</dt><dd id="retry">—</dd>
         <dt>Локация</dt><dd id="location">—</dd>
         <dt>BT reset</dt><dd id="btreset">—</dd>
+        <dt>Защита памяти</dt><dd id="protect">—</dd>
+        <dt>Nudge</dt><dd id="nudge">—</dd>
       </dl>
-      <p class="note">Локация включается только как временное лечение зависшего BLE-скана и затем возвращается в исходное состояние.</p>
+      <p class="note">Фон в любом режиме запускает Health только при выключенном экране. Локация и BT reset относятся к ручному/legacy-пути и включаются только явными флагами.</p>
     </section>
 
     <section class="card wide">
       <h2>Статистика <small id="since"></small></h2>
       <div class="stats">
-        <div class="stat"><b id="disconnects">—</b><small>отключений<br>переход 1→0</small></div>
-        <div class="stat"><b id="attempts">—</b><small>попыток<br>восстановления</small></div>
-        <div class="stat"><b id="success">—</b><small>успешных<br>восстановлений</small></div>
-        <div class="stat"><b id="fail">—</b><small>неудачных<br>попыток</small></div>
-        <div class="stat"><b id="availability">—</b><small>доступность<br>за текущую загрузку</small></div>
-        <div class="stat"><b id="connectedtime">—</b><small>в связи<br>за текущую загрузку</small></div>
+        <div class="stat"><b id="idleratio">—</b><small>idle revive<br>успех / попытки</small></div>
+        <div class="stat"><b id="idleavg">—</b><small>среднее<br>idle revive</small></div>
+        <div class="stat"><b id="manualcount">—</b><small>ручных<br>попыток</small></div>
+        <div class="stat"><b id="failcount">—</b><small>неудач<br>всего</small></div>
+        <div class="stat"><b id="availability">—</b><small>доступность<br>за загрузку</small></div>
+        <div class="stat"><b id="connectedtime">—</b><small>в связи<br>за загрузку</small></div>
       </div>
       <dl class="kv event-times">
+        <dt>С текущей версии</dt><dd id="verstats">—</dd>
+        <dt>Всего с последнего сброса</dt><dd id="totals">—</dd>
+        <dt>Причины неудач</dt><dd id="failreasons">—</dd>
+        <dt>Последняя неудача</dt><dd id="lastfailure">—</dd>
         <dt>Последний reconnect</dt><dd id="lastreconnect">—</dd>
         <dt>Последний nudge</dt><dd id="lastnudge">—</dd>
         <dt>Последний BT reset</dt><dd id="lastbt">—</dd>
       </dl>
-      <p class="note"><b>Nudge</b> — мягкий «толчок» Huawei Health: модуль открывает activity, чтобы приложение заново инициировало BLE-связь. Это не сброс Bluetooth. <b>Reconnect</b> — попытка восстановления после обрыва. <b>BT reset</b> — выключение и включение Bluetooth, только в агрессивном режиме.</p>
+      <p class="note"><b>Idle revive</b> — фоновый запуск Health при выключенном экране; <b>ручные попытки</b> — кнопка reconnect и legacy-команды. <b>Nudge</b> — мягкий «толчок»: открытие activity, чтобы приложение заново инициировало BLE-связь. <b>BT reset</b> — выключение и включение Bluetooth, только при явно разрешённом флаге.</p>
     </section>
 
     <section class="card wide">
@@ -189,13 +198,16 @@ details.events{margin:0}details.events summary{cursor:pointer;font-weight:700;di
           <h3>Режим работы</h3>
           <div class="mode-row">
             <select id="modeselect" aria-label="Режим работы">
-              <option value="minimal">Минимальный — только уведомления</option>
-              <option value="balanced">Сбалансированный — рекомендуется</option>
-              <option value="aggressive">Агрессивный — разрешает BT reset</option>
+              <option value="eco">Eco — рекомендуется</option>
+              <optgroup label="Дополнительно (legacy)">
+                <option value="minimal">Eco + защита памяти (редко нужно)</option>
+                <option value="balanced">Legacy: ручная локация</option>
+                <option value="aggressive">Legacy: ручная локация + BT reset</option>
+              </optgroup>
             </select>
-            <button id="applymode"><span class="btn-title">Применить режим</span><span class="btn-desc">Записать шаблон в конфиг</span></button>
+            <button id="applymode"><span class="btn-title">Применить режим</span><span class="btn-desc">Изменить параметры режима, сохранив остальные настройки</span></button>
           </div>
-          <p class="note"><b>Минимальный</b> — меньше фоновых проверок. <b>Сбалансированный</b> — штатный набор попыток. <b>Агрессивный</b> — дополнительно разрешает сброс Bluetooth по таймеру. Применение перезаписывает <code>config.conf</code> шаблоном выбранного режима.</p>
+          <p class="note"><b>Eco</b> — штатный event-driven режим: фон поднимает Health только при выключенном экране, без локации и BT reset; <b>minimal</b> разрешает ручной <code>ENABLE_PROTECT=1</code> с <code>OOM_ADJ=200</code>; <b>balanced/aggressive</b> — legacy-профили для ручных действий. Применение меняет только ключи режима, остальные настройки сохраняются; прежний конфиг копируется в <code>config.conf.bak</code>.</p>
         </div>
         <div class="control-group">
           <h3>Статистика</h3>
@@ -215,11 +227,11 @@ details.events{margin:0}details.events summary{cursor:pointer;font-weight:700;di
       <details class="help helpbox">
         <summary>Справка: термины и ограничения</summary>
         <h4>Что означает состояние</h4>
-        <p><b>Часы подключены</b> — у Huawei Health есть живой процесс и активное GATT-соединение с подходящим MAC. <b>Не подключены</b> — активного BLE-соединения с выбранными часами нет. <b>Неизвестно</b> — данных недостаточно или конфигурация не поддерживается; опасные действия безопасно пропускаются.</p>
+        <p><b>Часы подключены</b> — у пакета Huawei Health есть активное GATT-соединение с подходящим MAC (связь может держать и служебный процесс, даже если основной процесс приложения умер). <b>Не подключены</b> — активного BLE-соединения с выбранными часами нет. <b>Неизвестно</b> — данных недостаточно или конфигурация не поддерживается; опасные действия безопасно пропускаются.</p>
         <h4>Почему Classic Bluetooth может быть DISCONNECTED</h4>
         <p>Состояние адаптера Classic Bluetooth (A2DP/HFP) не описывает BLE GATT. Умные часы обычно подключаются по BLE, поэтому <code>STATE_DISCONNECTED</code> в этом поле нормален и не противоречит статусу «Часы подключены».</p>
         <h4>Статистика и события</h4>
-        <p>Счётчики ведутся с последнего сброса. Отключение считается один раз при переходе 1→0, а не при каждом опросе. Доступность и время связи рассчитаны только в текущей загрузке. Список событий хранит последние 20 записей.</p>
+        <p>Счётчики ведутся с последнего сброса; отдельно показываются idle-revive и ручные попытки, среднее время idle-revive и причины неудач. Отдельная строка «С текущей версии» начинает счёт заново при обновлении модуля, не стирая общую историю. Доступность и время связи рассчитаны только в текущей загрузке. Список событий хранит последние 100 записей.</p>
         <h4>Безопасность</h4>
         <p>MAC маскируется, полные системные логи и секреты не показываются. Управление работает только через KSU WebUI root bridge; в обычном браузере live-данные и команды недоступны.</p>
       </details>
@@ -234,20 +246,21 @@ const BACKEND='/data/adb/modules/hwblekeep/bin/webui.sh';
 const REFRESH_MS=60000, DISCONNECTED_REFRESH_MS=15000;
 let lastOk=0, loading=false, bridgeReady=false, busySince=0, busyTimer=null, refreshTimer=null, freshnessTimer=null, pollMs=DISCONNECTED_REFRESH_MS;
 const $=id=>document.getElementById(id);
-const text=(id,v)=>{$(id).textContent=(v===undefined||v===null||v==='')?'—':String(v)};
+const text=(id,v)=>{const el=$(id);if(el)el.textContent=(v===undefined||v===null||v==='')?'—':String(v)};
 const labels={start:'Запуск службы',stop:'Остановка службы',restart:'Перезапуск службы',selftest:'Самопроверка модуля',reconnect:'Переподключение часов',mode:'Применение режима',stats_reset:'Сброс статистики'};
 
 function bridge(){return window.ksu&&typeof ksu.exec==='function'?window.ksu:(window.ksud&&typeof ksud.exec==='function'?window.ksud:null)}
 function exec(cmd,timeoutMs){return new Promise(resolve=>{const k=bridge();if(!k)return resolve({code:127,out:'',err:'KSU bridge unavailable'});const cb='__hw_'+Date.now()+'_'+Math.random().toString(36).slice(2);let done=false;const finish=r=>{if(done)return;done=true;try{delete window[cb]}catch(e){}resolve(r)};window[cb]=(code,out,err)=>finish({code:code||0,out:out||'',err:err||''});try{k.exec(cmd,'{}',cb)}catch(e){finish({code:126,out:'',err:String(e)})}setTimeout(()=>finish({code:124,out:'',err:'Таймаут KSU exec'}),timeoutMs||12000)})}
-function backend(action,arg,timeout){const commands={status:'status',start:'start',stop:'stop',restart:'restart',selftest:'selftest',reconnect:'reconnect',stats_reset:'stats_reset'};let suffix=commands[action];if(action==='mode'&&['minimal','balanced','aggressive'].includes(arg))suffix='mode '+arg;if(!suffix)return Promise.resolve({code:64,out:'',err:'Invalid action'});return exec("sh '"+BACKEND+"' "+suffix,timeout)}
+function backend(action,arg,timeout){const commands={status:'status',start:'start',stop:'stop',restart:'restart',selftest:'selftest',reconnect:'reconnect',stats_reset:'stats_reset'};let suffix=commands[action];if(action==='mode'&&['eco','minimal','balanced','aggressive'].includes(arg))suffix='mode '+arg;if(!suffix)return Promise.resolve({code:64,out:'',err:'Invalid action'});return exec("sh '"+BACKEND+"' "+suffix,timeout)}
 function duration(sec){sec=Number(sec)||0;const h=Math.floor(sec/3600),m=Math.floor(sec%3600/60);return h?h+' ч '+m+' мин':m+' мин'}
 function nextPaint(){return new Promise(resolve=>{let done=false;const go=()=>{if(!done){done=true;resolve()}};requestAnimationFrame(()=>requestAnimationFrame(go));setTimeout(go,80)})}
 
 function setBusy(on,title,detail){
-  $('busy').classList.toggle('hidden',!on);
-  $('busy').setAttribute('aria-busy',on?'true':'false');
+  const box=$('progress');if(!box)return;
+  box.classList.toggle('hidden',!on);
+  box.setAttribute('aria-busy',on?'true':'false');
   document.body.setAttribute('aria-busy',on?'true':'false');
-  clearInterval(busyTimer);
+  clearInterval(busyTimer);busyTimer=null;
   if(on){
     busySince=Date.now();
     $('busyTitle').textContent=title||'Подождите…';
@@ -273,8 +286,10 @@ function render(d){
   text('bluetooth',btText);
   text('daemon',d.daemon_alive?'Работает · PID '+d.daemon_pid:'Остановлен');
   text('watcher',d.watcher_alive?'Работает · PID '+d.watcher_pid:'Остановлен');
-  text('degraded',d.degraded&&d.degraded!=='no'?d.degraded:'Нет');
   text('uptime',duration(d.uptime));
+  text('ecostate',(d.eco_state||'unknown')+' · экран '+(d.screen_on?'включён':'выключен'));
+  text('nextidle',d.next_idle_in==='-'||d.next_idle_in===''?'—':d.next_idle_in+' с');
+  text('degraded',d.degraded&&d.degraded!=='no'?d.degraded:'Нет');
   const scanMap={active:'активно (active)',suspended:'приостановлено (suspended)'};
   text('scan',scanMap[d.scan_state]||d.scan_state);
   text('scans',d.scan_count);
@@ -284,17 +299,28 @@ function render(d){
   text('app',d.app+(d.app_installed?' · установлен':' · не установлен')+' · pm '+(d.app_pm_state||'unknown'));
   text('appversion',d.app_version);
   text('activity',d.activity+' · '+d.activity_state);
-  const modeNames={minimal:'минимальный',balanced:'сбалансированный',aggressive:'агрессивный'};
-  text('mode',d.mode+(modeNames[d.mode]?' ('+modeNames[d.mode]+')':''));
-  $('modeselect').value=d.mode;
+  const modeNames={eco:'Eco (рекомендуется)',minimal:'Eco + защита памяти',balanced:'Legacy: ручная локация',aggressive:'Legacy: локация + BT reset'};
+  text('mode',d.mode+(modeNames[d.mode]?' — '+modeNames[d.mode]:''));
+  if($('modeselect'))$('modeselect').value=d.mode;
   text('interval',d.interval+' с');
-  text('retry',d.retry_schedule);
+  text('retry',d.idle_retry_schedule||d.retry_schedule);
   text('location','mode '+d.location_mode+' · owned '+d.location_owned+' · enabled '+d.location_enabled);
   text('btreset',d.bt_reset_enabled?'разрешён':'запрещён');
-  ['disconnects','attempts','success','fail'].forEach(k=>text(k,d['stats_'+k]));
-  text('availability',d.availability_boot+'%');
+  text('protect',d.protect_enabled?'включена (oom)':'выключена');
+  text('nudge',(d.nudge_method||'none')+(d.appop_enabled||d.perms_enabled?' · appop/perms: да':''));
+  const idleAttempts=Number(d.stats_idle_attempts)||0, idleSuccess=Number(d.stats_idle_success)||0;
+  text('idleratio',idleSuccess+'/'+idleAttempts);
+  text('idleavg',idleSuccess?String(d.idle_avg_sec)+' с':'—');
+  text('manualcount',d.stats_manual_attempts||0);
+  text('failcount',d.stats_fail||0);
+  text('availability',(d.availability_boot||'0.0')+'%');
   text('connectedtime',duration(d.connected_seconds_boot));
   text('since','· с '+d.stats_since);
+  const verPart=d.stats_ver?`${d.stats_ver} · idle ${d.stats_ver_idle_success||0}/${d.stats_ver_idle_attempts||0}${Number(d.stats_ver_idle_success)?' · ср '+d.ver_idle_avg_sec+' с':''} · ручных ${d.stats_ver_manual_attempts||0} · неудач ${d.stats_ver_fail||0} · с ${d.stats_ver_since||'—'}`:'—';
+  text('verstats',verPart);
+  text('totals',`отключений ${d.stats_disconnects||0} · попыток ${d.stats_attempts||0} · успехов ${d.stats_success||0} · неудач ${d.stats_fail||0} · незавершённых ${d.stats_incomplete||0} · nudge ${d.stats_nudges||0} · BT reset ${d.stats_bt_resets||0}`);
+  text('failreasons',`launch ${d.stats_fail_launch||0} · crash ${d.stats_fail_crash||0} · нет связи ${d.stats_fail_no_link||0} · потеряна после локации ${d.stats_fail_link_lost||0} · прочее ${d.stats_fail_other||0}`);
+  text('lastfailure',d.last_failure||'нет записей');
   text('lastreconnect',d.last_reconnect||'нет записей');
   text('lastnudge',d.last_nudge||'нет записей');
   text('lastbt',d.last_bt_reset||'нет записей');
@@ -320,12 +346,13 @@ window.addEventListener('pageshow',resume);
 async function refresh(manual){
   if(loading||!bridgeReady||(!manual&&!isActive()))return;
   loading=true;
+  const first=!lastOk;
   $('refresh').disabled=true;$('refresh').classList.add('spinning');
-  if(manual)setBusy(true,'Обновление статуса…','Читаем состояние модуля');
+  if(manual)setBusy(true,first?'Загрузка данных модуля…':'Обновление статуса…','Читаем состояние модуля');
   $('hero').classList.add('loading');
-  $('fresh').className='badge warn';$('fresh').textContent='Обновление…';
+  $('fresh').className='badge warn';$('fresh').textContent=first?'Загрузка…':'Обновление…';
   if(manual)await nextPaint();
-  const r=await backend('status',null,12000);
+  const r=await backend('status',null,first?12000:8000);
   try{
     if(r.code)throw new Error(r.err||('Backend exit '+r.code));
     const d=JSON.parse(r.out);render(d);pollMs=d.connected==='1'?REFRESH_MS:DISCONNECTED_REFRESH_MS;lastOk=Date.now();$('error').classList.add('hidden');
@@ -333,7 +360,8 @@ async function refresh(manual){
     $('error').textContent='Ошибка данных: '+e.message;$('error').classList.remove('hidden');
   }finally{
     loading=false;$('refresh').disabled=false;$('refresh').classList.remove('spinning');
-    $('hero').classList.remove('loading');if(manual)setBusy(false);freshness();scheduleRefresh();
+    $('hero').classList.remove('loading');$('shell').setAttribute('aria-busy','false');
+    if(manual)setBusy(false);freshness();scheduleRefresh();
   }
 }
 
@@ -342,7 +370,6 @@ function controls(enabled){document.querySelectorAll('[data-action],#reset,#appl
 async function action(name,arg){
   if(!bridgeReady||loading)return;
   loading=true;controls(false);
-  const long=name==='selftest'||name==='reconnect'||name==='restart';
   const detail=name==='selftest'?'Проверяем конфиг, процессы и детекторы. Обычно 5–15 секунд.':name==='reconnect'?'Безопасная попытка до 20 секунд. Локация и Bluetooth не изменяются.':'Выполняем команду модуля…';
   setBusy(true,(labels[name]||name)+'…',detail);
   $('resultBox').classList.remove('hidden');$('resultBox').open=true;
@@ -368,8 +395,8 @@ document.querySelectorAll('[data-action]').forEach(b=>b.onclick=async()=>{
 });
 $('applymode').onclick=()=>{
   const m=$('modeselect').value;
-  if(m==='aggressive'&&!confirm('Агрессивный режим разрешает автоматический сброс Bluetooth по таймеру. Применить?'))return;
-  if(!confirm('Применение режима перезапишет config.conf шаблоном «'+m+'». Продолжить?'))return;
+  if(m==='aggressive'&&!confirm('Legacy-режим aggressive разрешает автоматический сброс Bluetooth в ручном/legacy-пути. Применить?'))return;
+  if(!confirm('Применить режим «'+m+'»? Изменятся только параметры режима; остальные настройки сохранятся, прежний config.conf будет сохранён как config.conf.bak.'))return;
   action('mode',m);
 };
 $('reset').onclick=()=>{if(confirm('Сбросить все счётчики и события? Настройки сохранятся, отменить сброс нельзя.'))action('stats_reset')};
@@ -379,7 +406,7 @@ $('reset').onclick=()=>{if(confirm('Сбросить все счётчики и 
     setBusy(false);
     $('bridge').textContent='KSU WebUI bridge недоступен. Откройте интерфейс через KernelSU Next → Модули → HwBleKeep → WebUI. В обычном браузере live-данные и управление недоступны.';
     $('bridge').classList.remove('hidden');$('fresh').textContent='Недоступно';$('connection').textContent='Нет данных';
-    controls(false);return;
+    $('shell').setAttribute('aria-busy','false');controls(false);return;
   }
   bridgeReady=true;
   setBusy(true,'Загрузка данных модуля…','Получаем состояние HwBleKeep');
