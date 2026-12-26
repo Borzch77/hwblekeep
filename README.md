@@ -1,9 +1,21 @@
-# hwblekeep 4.1.0
+# hwblekeep 4.2.0
 
 Root-модуль KernelSU/Magisk для поддержания BLE-соединения Huawei Health с часами.
-Версия 4.1.0 — **экономичный event-driven режим (eco)**: CPU-экономия важнее постоянной
+Версия 4.2.0 — **экономичный event-driven режим (eco)**: CPU-экономия важнее постоянной
 связи, модуль никогда не мешает пользователю и не запускает Health при включённом экране.
-Версия 4.1.0 ускоряет WebUI/CLI, исправляет статистику и делает режимы понятнее.
+
+## Что изменилось в 4.2.0
+
+- **WebUI-статус без внешних процессов на каждое поле**: JSON собирается shell builtins
+  (`echo -n -E`) вместо внешнего `printf`; на `mksh` это убирает ~160 запусков toybox на
+  запрос и снижает время/CPU статуса WebUI с ~2.5–4.5 с до ~0.4–0.5 с (без спавнов в фоне).
+- **Экран по событиям**: если ROM присылает `screen_toggled` (модуль это запомнил в
+  `screen_events_seen`), при мёртвом процессе и включённом экране daemon спит до события
+  (один `sleep 86400`), без периодического `dumpsys power`. Опрос `SCREEN_RECHECK=120` с
+  остаётся только как страховка для ROM без событий экрана.
+- Тесты: WebUI 16/16 (запрет внешнего `printf/awk` в backend), eco 22/22 (нет периодического
+  `dumpsys power` после события экрана); остальные наборы без регрессий.
+- Исправлены мелочи документации: обезличен суффикс устройства в матрице проверки.
 
 ## Что изменилось в 4.1.0
 
@@ -115,7 +127,7 @@ Root-модуль KernelSU/Magisk для поддержания BLE-соедин
 
 | Конфигурация | Статус |
 |---|---|
-| Infinix X6710, Android 14, KSU Next, Health 15.1.4.340 → 17.0.11.310, suffix `ba:56` | Live v4.0.0–v4.1.0: revive ~77 с, экран не зажигался, 28 тиков/30 мин; WebUI/CLI ускорены в v4.1.0; sandbox-тесты OK |
+| Устройство X (Android 14, KSU Next, Health 15.1.4.340 → 17.0.11.310, suffix `xx:xx`) | Live v4.0.0–v4.2.0: revive ~77 с, экран не зажигался, 28 тиков/30 мин; WebUI/CLI ускорены в v4.1.0 и v4.2.0 (статус ~0.47 с); sandbox-тесты OK |
 | Обновление Health (любая версия) | Launcher/activity, dataDir LSPatch и GATT/экран определяются динамически; после обновления перезапуск модуля не обязателен для следующей попытки |
 | Другой полный MAC, список, auto, пустой MAC, name mismatch | Fixture-регрессии: OK; live при `connected=0` ложных срабатываний нет |
 | Другой/отсутствующий пакет, отсутствующий GATT/Scanner, высокий Active Time | Fixture-регрессии: OK; missing APP проверен live |
@@ -143,7 +155,7 @@ daemon; неверный режим конфиг не меняет. Фон в л
 ## Установка
 
 ```sh
-su -c 'ksud module install /storage/emulated/0/Documents/hwblekeep/v4.1.0/hwblekeep-v4.1.0.zip'
+su -c 'ksud module install /storage/emulated/0/Documents/hwblekeep/v4.2.0/hwblekeep-v4.2.0.zip'
 su -c 'sh /data/adb/modules/hwblekeep/bin/hwblekeep restart'
 ```
 
