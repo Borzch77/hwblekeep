@@ -1,5 +1,16 @@
 # Changelog
 
+## v4.2.0 (versionCode 13, 2026-12-26)
+- **CPU WebUI**: горячий JSON-вывод `webui.sh` переведён с внешнего `printf` (в mksh это
+  toybox-процесс на каждый вызов, ~160 на запрос) на shell builtins `echo -n -E`; статус
+  WebUI ускорен с ~2.5–4.5 с до ~0.45–0.5 с, лишние процессы не остаются.
+- **CPU daemon**: после первого `screen_toggled` (маркер `screen_events_seen`) при мёртвом
+  процессе и включённом экране daemon ждёт событие одним `sleep 86400` — без периодического
+  `dumpsys power` каждые 120 с; страховочный `SCREEN_RECHECK` работает только на ROM без
+  событий экрана.
+- **Тесты**: webui 16/16 (запрет внешнего `printf`/`awk` в backend), eco 22/22 (ожидание по
+  событию без power-дампа); обезличен суффикс устройства в пользовательском README.
+
 ## v4.1.0 (versionCode 12, 2026-12-25)
 - **Скорость WebUI/CLI**: статус использует один снимок `dumpsys bluetooth_manager` и один
   awk-проход (`bt_summary_file`) для GATT-связи, сканера, scan info, Classic BT и последнего
