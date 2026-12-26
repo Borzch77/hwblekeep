@@ -1,6 +1,6 @@
 id=hwblekeep
 name=Huawei Watch BLE Keeper
-version=4.1.0
-versionCode=12
+version=4.2.0
+versionCode=13
 author=local
-description=Eco event-driven Huawei Health BLE keeper: idle-only revive after process death, never launches while the screen is on, no background dumpsys/wake-locks, 15m-2h backoff, fast WebUI/status, accurate idle/manual stats, optional memory trim.
+description=Eco event-driven Huawei Health BLE keeper: idle-only revive after process death, never launches while the screen is on, no background dumpsys/wake-locks, 15m-2h backoff, builtin-fast WebUI (no per-field forks), event-driven screen recheck, accurate idle/manual stats, optional memory trim.
