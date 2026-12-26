@@ -35,7 +35,7 @@ consume_events() {
     IFS= read -r EV_SCREEN < "$STATE/.ev_screen"
     rm -f "$STATE/.ev_screen"
     case "$EV_SCREEN" in
-      0|1) echo "$EV_SCREEN" > "$STATE/screen_on"; log_msg "event: screen_toggled=$EV_SCREEN" ;;
+      0|1) echo "$EV_SCREEN" > "$STATE/screen_on"; echo 1 > "$STATE/screen_events_seen"; log_msg "event: screen_toggled=$EV_SCREEN" ;;
     esac
   fi
   if [ -f "$STATE/.ev_crash" ]; then EV_CRASH=1; rm -f "$STATE/.ev_crash"; fi
@@ -220,6 +220,10 @@ fi
 while :; do
   consume_events
   scr=$(cat "$STATE/screen_on" 2>/dev/null); [ "$scr" = 0 ] || scr=1
+  # If this ROM emits screen_toggled (event-watch wakes the sleep), never poll
+  # power: wait for the event (single 86400s sleep). Poll only as a fallback.
+  scr_wait=$SCREEN_RECHECK
+  [ -f "$STATE/screen_events_seen" ] && scr_wait=86400
   now=$(now_up)
   state=$(st_get)
   pid=$(app_pid)
@@ -265,21 +269,21 @@ while :; do
         else
           st_set dead_pending
           log_msg "dead_pending: main process dead, screen on -> wait (no launch while user active)"
-          w=$SCREEN_RECHECK
+          w=$scr_wait
         fi
         ;;
       dead_pending)
         if [ "$scr" = 0 ]; then
           arm_dead "$now"; w=$WAIT_ARM
         else
-          w=$SCREEN_RECHECK
+          w=$scr_wait
         fi
         ;;
       idle_armed)
         if [ "$scr" = 1 ]; then
           st_set dead_pending
           log_msg "idle_cancel: screen on before timer -> no launch"
-          w=$SCREEN_RECHECK
+          w=$scr_wait
         else
           next=$(cat "$STATE/next_attempt_up" 2>/dev/null)
           case "$next" in ''|*[!0-9]*) next=0 ;; esac
@@ -292,16 +296,17 @@ while :; do
         ;;
       *)
         st_set dead_pending
-        w=$SCREEN_RECHECK
+        w=$scr_wait
         ;;
     esac
   fi
 
   do_wait "$w"
 
-  # Safety net if a ROM does not emit screen_toggled: one power dump only while
-  # the process is dead and the user was active.
-  if [ "$(st_get)" = dead_pending ] && [ "$(cat "$STATE/screen_on" 2>/dev/null)" = 1 ] \
+  # Safety net if a ROM does not emit screen_toggled: power dump only while
+  # the process is dead, the user was active, and no screen event was ever seen.
+  if [ ! -f "$STATE/screen_events_seen" ] \
+      && [ "$(st_get)" = dead_pending ] && [ "$(cat "$STATE/screen_on" 2>/dev/null)" = 1 ] \
       && [ ! -f "$STATE/.ev_screen" ] && [ ! -f "$STATE/.ev_died" ] && [ ! -f "$STATE/.ev_started" ]; then
     if screen_is_off; then
       echo 0 > "$STATE/screen_on"
