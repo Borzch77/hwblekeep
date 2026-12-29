@@ -1,8 +1,13 @@
-# hwblekeep 4.2.0
+# hwblekeep 4.2.1
 
 Root-модуль KernelSU/Magisk для поддержания BLE-соединения Huawei Health с часами.
-Версия 4.2.0 — **экономичный event-driven режим (eco)**: CPU-экономия важнее постоянной
+Версия 4.2.1 — **экономичный event-driven режим (eco)**: CPU-экономия важнее постоянной
 связи, модуль никогда не мешает пользователю и не запускает Health при включённом экране.
+
+## Что изменилось в 4.2.1
+
+- Метаданные модуля: автор указан как `Borzch77` (`author=Borzch77` в `module.prop`).
+- Логика работы, конфигурация и интерфейс не менялись (исправление метаданных).
 
 ## Что изменилось в 4.2.0
 
@@ -127,7 +132,7 @@ Root-модуль KernelSU/Magisk для поддержания BLE-соедин
 
 | Конфигурация | Статус |
 |---|---|
-| Устройство X (Android 14, KSU Next, Health 15.1.4.340 → 17.0.11.310, suffix `xx:xx`) | Live v4.0.0–v4.2.0: revive ~77 с, экран не зажигался, 28 тиков/30 мин; WebUI/CLI ускорены в v4.1.0 и v4.2.0 (статус ~0.47 с); sandbox-тесты OK |
+| Устройство X (Android 14, KSU Next, Health 15.1.4.340 → 17.0.11.310, suffix `xx:xx`) | Live v4.0.0–v4.2.1: revive ~77 с, экран не зажигался, 28 тиков/30 мин; WebUI/CLI ускорены в v4.1.0 и v4.2.0 (статус ~0.47 с); sandbox-тесты OK |
 | Обновление Health (любая версия) | Launcher/activity, dataDir LSPatch и GATT/экран определяются динамически; после обновления перезапуск модуля не обязателен для следующей попытки |
 | Другой полный MAC, список, auto, пустой MAC, name mismatch | Fixture-регрессии: OK; live при `connected=0` ложных срабатываний нет |
 | Другой/отсутствующий пакет, отсутствующий GATT/Scanner, высокий Active Time | Fixture-регрессии: OK; missing APP проверен live |
@@ -155,7 +160,7 @@ daemon; неверный режим конфиг не меняет. Фон в л
 ## Установка
 
 ```sh
-su -c 'ksud module install /storage/emulated/0/Documents/hwblekeep/v4.2.0/hwblekeep-v4.2.0.zip'
+su -c 'ksud module install /storage/emulated/0/Documents/hwblekeep/v4.2.1/hwblekeep-v4.2.1.zip'
 su -c 'sh /data/adb/modules/hwblekeep/bin/hwblekeep restart'
 ```
 
