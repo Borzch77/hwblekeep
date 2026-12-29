@@ -1,5 +1,11 @@
 # Changelog
 
+## v4.2.1 (versionCode 14, 2026-12-29)
+- **Автор модуля**: `author=local` → `author=Borzch77` в `module.prop` (метаданные модуля;
+  код, конфиг и поведение не изменялись).
+- **Доки**: `src/README.md` (раздел 4.2.1, путь установки v4.2.1), `README.md`,
+  `docs/PROJECT.md`.
+
 ## v4.2.0 (versionCode 13, 2026-12-26)
 - **CPU WebUI**: горячий JSON-вывод `webui.sh` переведён с внешнего `printf` (в mksh это
   toybox-процесс на каждый вызов, ~160 на запрос) на shell builtins `echo -n -E`; статус
